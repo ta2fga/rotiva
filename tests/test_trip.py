@@ -500,6 +500,60 @@ class NeutralTest(unittest.TestCase):
             t += 0.3
         self.assertEqual(g.idle_rpm, CFG["idle_hi"])
 
+    @staticmethod
+    def _eco_upshift(g, t, v0=19.0, acc_kmh_s=0.9):
+        """2. viteste hızlanma, 0,4 sn debriyaj, rölanti bandında 3.'ye oturup yavaşça hızlanma (devir/hız tam)."""
+        r2, r3 = DEFAULT_RATIOS[1], DEFAULT_RATIOS[2]
+        out = []
+        for i in range(15):                                   # 2. vites, ~1100 -> ~1350 d/dk
+            v = 16 + i * 0.2
+            g.update(t, v / r2 * 1000, float(round(v)))
+            t += 0.2
+        rp = v / r2 * 1000
+        for k in (1, 2):                                      # debriyaj: devir hızla düşer, hız sabit
+            g.update(t, rp - k * 230, float(round(v0)))
+            t += 0.2
+        v = v0
+        while v / r3 * 1000 < g.idle_rpm + CFG["idle_band"]:  # 3. vites, devir rölanti bandında hızla birlikte artıyor
+            g.update(t, v / r3 * 1000, float(round(v)))
+            out.append(g.state)
+            t += 0.2
+            v += acc_kmh_s * 0.2
+        return out
+
+    def test_low_rpm_upshift_into_third_is_shown_while_accelerating(self):
+        """Ekonomik sürüş: 2 -> 3 geçişi rölanti bandına (~890-980 d/dk) iniyor; devir hızla birlikte arttığı için
+        3. vites bant içinde de gösterilir (N'de takılmaz; yavaş hızlanmada 'zorlanma' puanı da kaybolmaz)."""
+        g = GearEstimator(list(DEFAULT_RATIOS), [100] * 5, cfg=dict(CFG, reestimate_n=10 ** 9))
+        seq = self._eco_upshift(g, T0)
+        self.assertIn(NEUTRAL, seq[:2])                       # debriyaj bırakılırken N
+        self.assertEqual(seq[-1], 3, seq)
+        self.assertNotIn(4, seq)
+        self.assertNotIn(5, seq)
+
+    def test_neutral_idle_noise_with_rising_speed_shows_no_gear(self):
+        """Boşta yokuş aşağı (hız artıyor), rölanti devri gürültülü: 3./4. vites sanılmaz."""
+        g = GearEstimator(list(DEFAULT_RATIOS), [100] * 5, cfg=dict(CFG, reestimate_n=10 ** 9))
+        t = T0
+        for i in range(10):
+            g.update(t, 2000, 40.0)                           # 4. vites ~2000 d/dk (40/21,5 değil: 4. 29)
+            t += 0.2
+        noise = (0, 40, -25, 45, -10, 50, -30, 35, 5, 55)
+        seen = []
+        for i in range(60):
+            g.update(t, 830 + noise[i % len(noise)], float(round(22 + i * 0.25)))
+            seen.append(g.state)
+            t += 0.2
+        self.assertEqual(seen[-1], NEUTRAL)
+        self.assertFalse([s for s in seen[5:] if s is not None and s >= 1], seen)
+
+    def test_engine_off_sample_in_window_does_not_crash(self):
+        """Pencerede devri 0 olan örnek (yuvarlanırken motor stop/okuma 0): log(0) bölme hatası yok."""
+        g = GearEstimator()
+        g.update(T0, 0.0, 14.0)
+        self.assertIsNone(g.update(T0 + 0.6, 900.0, 12.0))
+        self.assertEqual(g.update(T0 + 1.2, 905.0, 12.0), 2)
+
 
 class ScoringTest(unittest.TestCase):
     def test_cycle_events(self):

@@ -22,7 +22,7 @@ Boşta / debriyaj (NEUTRAL) hemen (tek örnekle, histerezissiz) yayınlanır; vi
    (push_rpm, son iki hız örneğinden hız kestirimiyle) hizalı çifti beklemeden yakalanır; düşüş sırasında oran
    3 -> 4 -> 5 merkezlerinden geçtiği için bu adımda vites adayı da oluşmaz;
  - rölanti bandında (öğrenilen rölanti + idle_band) hareket: oran hiçbir vitese uymuyor, ya da yüksek bir vitese
-   (idle_gear_max üstü) uyuyor ama araç zaten o viteste değil (rölantide 4./5. viteste gitmek akla yatkın değil;
+   (idle_gear_max üstü) uyuyor ama araç zaten o viteste değil ve devir hızla birlikte yükselmiyor (rölantide 4./5. viteste gitmek akla yatkın değil;
    boşta kayarken hız düştükçe oran 5 -> 4 -> 3 merkezlerinden geçer), ya da pencerede hız değişirken devir sabit.
 Rölanti devri, dururken ölçülen devirlerin medyanıyla izlenir (kayda yazılmaz; varsayılan idle_rpm).
 
@@ -94,6 +94,8 @@ CFG = dict(
     decl_lag=0.3,         # sert frende hız okuması gecikebilir: pay = |hız değişimi/sn| * bu / hız
     coast_win_s=1.2, coast_min_s=0.5,   # rölantide "devir hızı izlemiyor" penceresi
     coast_dv=2.0, coast_rel=0.06,       # pencerede hız en az bu kadar (km/s) değişmeli, oran (log) en az bu kadar
+    track_dv=1.0, track_rpm=40.0, track_tol=0.03,   # rölantide vites: pencerede hız ve devir birlikte bu kadar artmalı
+    track_margin=60.0,    # ... ve devir rölantinin en az bu kadar üstünde olmalı (boşta rölanti gürültüsü vites sanılmasın)
     # öğrenme
     window_s=1.5, min_learn_rpm=1100, min_learn_speed=8.0,
     max_dspeed=8.0, max_drpm=1000, max_spread=0.03,  # hizalı örneklerde ivmelenme de öğretir; ölçüt oran dağılımı
@@ -257,6 +259,7 @@ class GearEstimator:
         self._cand_n = 0
         self._cand_t0 = 0.0
         self._cand_r = 0.0                    # adayın ilk örneğindeki log oran
+        self._track = None                    # rölanti bandında devri hızla birlikte artan (izleyen) aday vites
         self._last_consistent = -1e9
         self.last_pair_t = -1e9
         self.tracker = ShiftTracker(self.cfg["gap_reset_s"])
@@ -345,6 +348,7 @@ class GearEstimator:
         self._recent.clear()
         self._speeds.clear()
         self._last_rpm = None
+        self._track = None
         self.state, self._cand, self._cand_n = None, None, 0
         self._mute_until = self.last_pair_t + self.cfg["gap_reset_s"] + 0.5
         self.dirty = True
@@ -406,6 +410,7 @@ class GearEstimator:
     def _clutch(self, t: float, rpm: float, speed: float, raw, prev) -> bool:
         """Hizalı çiftte debriyaj/boşta kanıtı (sınıflama bir vites dese bile). prev: önceki hizalı çift."""
         c = self.cfg
+        tr, self._track = self._track, None         # izleme yalnızca ardışık örneklerde sürer
         if rpm < c["min_rpm"] or speed < c["coast_speed"]:
             return False
         # devir hızla düşüyor, oran sıçrıyor (devir hızı izlemiyor): debriyaj basıldı. Zaten boştaysa gerekmez: geçişte
@@ -415,11 +420,21 @@ class GearEstimator:
                 return True
         if not self._at_idle(rpm):
             return False
-        # rölantide yüksek vites: ancak araç zaten o viteste ise (devir hızla birlikte rölantiye indiyse)
+        # rölantide yüksek vites: ancak araç zaten o viteste ise (devir hızla birlikte rölantiye indiyse) ya da devir
+        # hızla birlikte yükseliyorsa (alçak devirde vites büyütüp hızlanma; boşta rölantide devir hızı izlemez)
         if raw is not None and raw > c["idle_gear_max"] and raw != self.state:
+            if rpm >= self.idle_rpm + c["track_margin"]:
+                if ((raw == tr and raw == self._cand
+                        and abs(math.log(speed / (rpm / 1000.0)) - self._cand_r) <= c["cand_tol"] + 1.0 / speed)
+                        or any(c["coast_min_s"] <= t - p[0] <= c["coast_win_s"] and p[1] >= c["min_rpm"] and p[2] > 0
+                               and speed - p[2] >= c["track_dv"] and rpm - p[1] >= c["track_rpm"]
+                               and abs(math.log(speed / p[2]) - math.log(rpm / p[1])) <= c["track_tol"] + 1.0 / speed
+                               for p in self._recent)):
+                    self._track = raw               # izlemesi görülmüş aday: oran kararlı kaldıkça sürer
+                    return False
             return True
         old = next((p for p in self._recent if t - p[0] <= c["coast_win_s"]), None)
-        if old is None or t - old[0] < c["coast_min_s"] or old[2] <= 0:
+        if old is None or t - old[0] < c["coast_min_s"] or old[2] <= 0 or old[1] < c["min_rpm"]:
             return self.state == NEUTRAL            # henüz pencere yok: boştaysa boşta kalır
         # rölantide pencere boyunca hız değişiyor ama devir izlemiyor: boşta kayma (oran değişimi; uçlardaki tam sayı
         # hız yuvarlaması için + 1/hız pay). Örnek hâlâ mevcut vitese uyuyorsa (viteste rölantiye inildi) uygulanmaz.

@@ -519,4 +519,49 @@ class GearTest {
         repeat(40) { g.update(t, 1300.0, 0.0); t += 0.3 }              // soğuk motor / gaz: sınırlı
         assertEquals(GearCfg().idleHi, g.idleRpm, 0.0)
     }
+
+    /** 2. viteste hızlanma, 0,4 sn debriyaj, rölanti bandında 3.'ye oturup yavaşça hızlanma (Python _eco_upshift ile aynı). */
+    private fun ecoUpshift(g: GearEstimator, t0: Double, v0: Double = 19.0, acc: Double = 0.9): List<Int?> {
+        val r2 = DEFAULT_RATIOS[1]; val r3 = DEFAULT_RATIOS[2]
+        val out = ArrayList<Int?>()
+        var t = t0
+        var v = 0.0
+        for (i in 0 until 15) { v = 16 + i * 0.2; g.update(t, v / r2 * 1000, kotlin.math.round(v)); t += 0.2 }
+        val rp = v / r2 * 1000
+        for (k in 1..2) { g.update(t, rp - k * 230, kotlin.math.round(v0)); t += 0.2 }
+        v = v0
+        while (v / r3 * 1000 < g.idleRpm + GearCfg().idleBand) {
+            g.update(t, v / r3 * 1000, kotlin.math.round(v)); out.add(g.state)
+            t += 0.2; v += acc * 0.2
+        }
+        return out
+    }
+
+    @Test fun lowRpmUpshiftIntoThirdIsShownWhileAccelerating() {
+        val g = GearEstimator(DEFAULT_RATIOS.copyOf(), IntArray(5) { 100 }, GearCfg(reestimateN = Int.MAX_VALUE))
+        val seq = ecoUpshift(g, 1_700_000_000.0)
+        assertTrue(seq.toString(), NEUTRAL in seq.take(2))              // debriyaj bırakılırken N
+        assertEquals(seq.toString(), 3, seq.last())                     // bant içinde de 3. (N'de takılmaz)
+        assertFalse(4 in seq || 5 in seq)
+    }
+
+    @Test fun neutralIdleNoiseWithRisingSpeedShowsNoGear() {
+        val g = GearEstimator(DEFAULT_RATIOS.copyOf(), IntArray(5) { 100 }, GearCfg(reestimateN = Int.MAX_VALUE))
+        var t = 1_700_000_000.0
+        repeat(10) { g.update(t, 2000.0, 40.0); t += 0.2 }
+        val noise = intArrayOf(0, 40, -25, 45, -10, 50, -30, 35, 5, 55)
+        val seen = ArrayList<Int?>()
+        for (i in 0 until 60) {
+            g.update(t, 830.0 + noise[i % noise.size], kotlin.math.round(22 + i * 0.25)); seen.add(g.state); t += 0.2
+        }
+        assertEquals(NEUTRAL, seen.last())
+        assertTrue(seen.toString(), seen.drop(5).none { it != null && it >= 1 })
+    }
+
+    @Test fun engineOffSampleInWindowGivesSameResultAsPython() {
+        val g = GearEstimator()
+        g.update(1_700_000_000.0, 0.0, 14.0)
+        assertNull(g.update(1_700_000_000.6, 900.0, 12.0))
+        assertEquals(2, g.update(1_700_000_001.2, 905.0, 12.0))
+    }
 }
