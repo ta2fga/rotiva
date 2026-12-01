@@ -68,9 +68,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -95,7 +97,7 @@ val ALL_CATEGORIES = CATEGORIES + "Telefon"
 @Composable
 fun ValueCard(item: Item, v: Double?, su: SpeedUnit, tu: TempUnit, modifier: Modifier = Modifier,
               valueSize: TextUnit = 40.sp, text: String? = null, neutralOk: Boolean = false, stale: Boolean = false,
-              centered: Boolean = false, onClick: (() -> Unit)? = null,
+              centered: Boolean = false, onClick: (() -> Unit)? = null, unitSize: TextUnit = TextUnit.Unspecified,
               footer: (@Composable ColumnScope.() -> Unit)? = null) {
     val (num, unit) = formatValue(item, v, su, tu)
     val txt = text ?: num
@@ -103,13 +105,16 @@ fun ValueCard(item: Item, v: Double?, su: SpeedUnit, tu: TempUnit, modifier: Mod
     val col = (if (neutralOk && (st == Status.OK || st == Status.NONE)) MaterialTheme.colorScheme.onSurface else statusColor(st))
         .let { if (stale) it.copy(alpha = 0.45f) else it }   // gecikmiş: soluk
     AppCard(modifier.fillMaxWidth().then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)) {
-        Text(item.name, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+        // tek satır + "…": kelime sınırında kesilip yanıltıcı kısalmasın ("Arıza Lambası ile Mesafe" → "Arıza")
+        Text(item.name, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1,
+            softWrap = false, overflow = TextOverflow.Ellipsis)
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom,
             horizontalArrangement = if (centered) Arrangement.Center else Arrangement.Start) {
             Text(txt, fontSize = valueSize, lineHeight = valueSize, fontWeight = FontWeight.Bold, color = col, maxLines = 1)
             if (unit.isNotEmpty()) {
                 Spacer(Modifier.size(6.dp))
-                Text(unit, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = if (valueSize.value >= 80) 24.sp else TextUnit.Unspecified,
+                Text(unit, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = if (unitSize != TextUnit.Unspecified) unitSize else if (valueSize.value >= 80) 24.sp else TextUnit.Unspecified,
+                    maxLines = 1, softWrap = false,                    // dar kutuda "km/s" → "km/" + "s" kırılmasın
                     modifier = Modifier.padding(bottom = (valueSize.value / 7).dp))
             }
         }
@@ -427,13 +432,11 @@ private fun DriveTileCard(item: Item, v: Double?, su: SpeedUnit, tu: TempUnit, s
     val txt = text ?: num
     val ref = maxOf(txt.length, formatValue(item, item.vmax, su, tu).first.length, formatValue(item, item.vmin, su, tu).first.length)
     val inner = (width - 28.dp).value                                  // AppCard iç boşluğu 14 dp × 2
-    val target = driveValueSize(size, others)
-    val unitDp = if (unit.isEmpty()) 0f else 6f + unit.length * (if (target >= 80f) 24f else 16f) * 0.55f
-    val valueSize = fitWidth(target, inner - unitDp, ref.toFloat())
-    ValueCard(item, v, su, tu, modifier, valueSize = valueSize.sp, text = text, neutralOk = item.category == DRIVE_CATEGORY,
+    val fit = driveTileText(size, others, inner, ref, unit.length, LocalDensity.current.fontScale)
+    ValueCard(item, v, su, tu, modifier, valueSize = fit.valueSp.sp, unitSize = fit.unitSp.sp, text = text, neutralOk = item.category == DRIVE_CATEGORY,
         stale = stale, centered = size == TileSize.L,
         footer = if (!editing) null else { {
-            val btn = when { inner >= 4 * 48f -> 48.dp; inner >= 4 * 40f -> 40.dp; else -> 36.dp }
+            val btn = driveEditButtonDp(inner).dp
             val oneRow = inner >= 4 * btn.value
             CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides btn) {
                 val up: @Composable () -> Unit = {

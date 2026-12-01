@@ -208,6 +208,39 @@ fun fitWidth(target: Float, widthDp: Float, chars: Float, min: Float = 14f): Flo
     return minOf(target, widthDp / (chars.coerceAtLeast(1f) * 0.6f)).coerceAtLeast(min)
 }
 
+/** Normal sürüş kutusundaki yazı boyları (sp): değer ve birim. */
+data class DriveTileText(val valueSp: Float, val unitSp: Float)
+
+/**
+ * Normal sürüş ekranı kutusunda değer ve birim yazı boyları. [innerDp] kutunun iç genişliği; [refChars] değerin olası
+ * en uzun hâlinin karakter sayısı; [unitChars] birim metninin uzunluğu (birim tek satırda, değerin sağında: ~0,6 × yazı
+ * boyu/karakter, 6 dp ara + 2 dp pay; Büyük kutuda 24 sp, diğerlerinde 16 sp, dar kutuda değere yer kalmıyorsa 12 sp).
+ * [fontScale] sistem yazı ölçeği: sp yazılar bu kadar büyür; sığdırma dp ile yapılıp sp'ye çevrilir (aksi hâlde büyük
+ * yazı ayarında taşıyor, birim iki satıra kırılıyordu).
+ */
+fun driveTileText(size: TileSize, others: Int, innerDp: Float, refChars: Int, unitChars: Int, fontScale: Float = 1f): DriveTileText {
+    val fs = fontScale.coerceAtLeast(0.5f)
+    val target = driveValueSize(size, others)
+    fun fit(unitSp: Float, min: Float): Float {
+        val unitDp = if (unitChars <= 0) 0f else 8f + unitChars * unitSp * fs * 0.6f   // 6 dp ara + pay; "m" geniş harf
+        return fitWidth(target * fs, innerDp - unitDp, refChars.toFloat(), min) / fs
+    }
+    if (target >= 80f) fit(24f, 14f).let { if (it >= 80f || unitChars <= 0) return DriveTileText(it, 24f) }
+    val v = fit(16f, 14f)
+    if (unitChars <= 0 || v * fs >= 20f) return DriveTileText(v, 16f)
+    return DriveTileText(fit(12f, 12f), 12f)                            // dar kutu: küçük birim, değere yer
+}
+
+/**
+ * Düzenleme düğmelerinin boyu (dp): 4'ü tek satıra sığıyorsa 48/40, yoksa iki satırda ikişer; dar kutuda (ör. 320 dp
+ * telefonda Küçük) iki düğme yan yana sığacak kadar küçülür, birbirinin üstüne binmez.
+ */
+fun driveEditButtonDp(innerDp: Float): Float = when {
+    innerDp >= 4 * 48f -> 48f
+    innerDp >= 4 * 40f -> 40f
+    else -> minOf(36f, innerDp / 2f).coerceAtLeast(0f)
+}
+
 /**
  * Tam ekran kutusunda değer yazısının boyu (dp): kutunun yüksekliğine ve [chars] karakterlik metnin genişliğe
  * sığmasına göre; [min]..[max] aralığına sıkıştırılır. Rakam genişliği ≈ 0,62 × yazı boyu varsayılır.
@@ -218,6 +251,30 @@ fun fitValueSize(widthDp: Float, heightDp: Float, chars: Float, min: Float = 18f
     val byWidth = widthDp / (chars.coerceAtLeast(1f) * 0.62f)
     return minOf(byHeight, byWidth).coerceIn(min, max)
 }
+
+/**
+ * Tam ekran kutusunda değer + birim satırının sığacağı değer yazı boyu (dp). Birim değerin %30'u boyundadır ama en az
+ * 12 dp ([fitValueSize]'ın yaklaşık hesabı bunu bilmez: dar, ör. Küçük kutuda birim kesiliyordu: "km/s" → "km/").
+ * Genişlik ≈ değer 0,62 × boy/karakter + 6 dp ara + birim 0,55 × birim boyu/karakter; yükseklik 0,8 × kutu.
+ * Alt sınır [min] (birim yine de sığmazsa en fazla birim kırpılır), üst sınır [max].
+ */
+fun fullscreenValueSize(widthDp: Float, heightDp: Float, valueChars: Int, unitChars: Int, min: Float = 14f, max: Float = 200f): Float {
+    if (widthDp <= 0f || heightDp <= 0f) return min
+    val n = valueChars.coerceAtLeast(1) * 0.62f
+    val byWidth = if (unitChars <= 0) widthDp / n else {
+        val u = unitChars * 0.55f
+        val big = (widthDp - 6f) / (n + 0.3f * u)                        // birim = 0,3 × boy (boy ≥ 40 iken)
+        if (big >= 40f) big else (widthDp - 6f - 12f * u) / n            // birim en az 12 dp
+    }
+    return minOf(heightDp * 0.8f, byWidth).coerceIn(min, max)
+}
+
+/**
+ * Köşe düğmeleri (kayıt göstergesi + çıkış) bu genişlikten dar bir kutudaysa kayıt göstergesi yalnızca nokta olur:
+ * aksi hâlde düğmeler kutudan geniş olup çıkış düğmesi kutunun/ekranın dışına itiliyordu (ör. 320 dp telefonda
+ * Küçük köşe kutusu).
+ */
+const val CORNER_COMPACT_BELOW_DP = 170f
 
 /** Kayıt süresi: "m:ss" ya da bir saati aşınca "s:mm:ss". */
 fun fmtElapsed(seconds: Double): String {

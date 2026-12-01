@@ -65,7 +65,8 @@ import com.ta2fga.rotiva.core.TileSize
 import com.ta2fga.rotiva.core.fullscreenPlan
 import com.ta2fga.rotiva.core.rowFractions
 import com.ta2fga.rotiva.core.rowWeight
-import com.ta2fga.rotiva.core.fitValueSize
+import com.ta2fga.rotiva.core.CORNER_COMPACT_BELOW_DP
+import com.ta2fga.rotiva.core.fullscreenValueSize
 import com.ta2fga.rotiva.core.fmtElapsed
 import com.ta2fga.rotiva.core.statusOf
 import com.ta2fga.rotiva.data.SpeedUnit
@@ -129,7 +130,7 @@ fun DriveFullscreen(shown: List<Item>, sizes: List<TileSize>, valueOf: (String) 
     var corner by remember { mutableStateOf(DpSize.Zero) }       // köşe düğmelerinin boyu (ölçülür)
     // köşe düğmeleri: kayıt göstergesi + çıkış (yarı saydam, küçük); altında kalan kutunun köşesinden 4 dp içeride
     @Composable
-    fun cornerControls(modifier: Modifier) {
+    fun cornerControls(modifier: Modifier, compact: Boolean) {
         Row(modifier.padding(4.dp).onSizeChanged { with(density) { corner = DpSize(it.width.toDp(), it.height.toDp()) } },
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             val scrim = MaterialTheme.colorScheme.background.copy(alpha = 0.55f)
@@ -141,8 +142,10 @@ fun DriveFullscreen(shown: List<Item>, sizes: List<TileSize>, valueOf: (String) 
                     .clearAndSetSemantics { contentDescription = (if (trip.paused) "Kayıt duraklatıldı, süre " else "Kayıt sürüyor, süre ") + elapsed },
                     verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.size(8.dp).background(if (trip.paused) ex.warn else ex.crit, CircleShape))
-                    Spacer(Modifier.size(6.dp))
-                    Text(elapsed, fontSize = 13.sp, color = fg)
+                    if (!compact) {                                  // dar köşe kutusu: yalnızca nokta (çıkış sığsın)
+                        Spacer(Modifier.size(6.dp))
+                        Text(elapsed, fontSize = 13.sp, color = fg, maxLines = 1, softWrap = false)
+                    }
                 }
             }
             IconButton(onClick = onExit, modifier = Modifier.size(40.dp).background(scrim, CircleShape)) {
@@ -160,10 +163,10 @@ fun DriveFullscreen(shown: List<Item>, sizes: List<TileSize>, valueOf: (String) 
             @Composable
             fun tile(i: Int, modifier: Modifier) {
                 val item = shown[i]
-                if (i == plan.corner) Box(modifier) {
+                if (i == plan.corner) BoxWithConstraints(modifier) {
                     FullscreenTile(item, valueOf(item.key), su, tu, text = if (item.key == DRIVE_GEAR) gearLabel else null,
                         stale = item.key in stale, modifier = Modifier.fillMaxSize(), reserveTopEnd = corner)
-                    cornerControls(Modifier.align(Alignment.TopEnd))
+                    cornerControls(Modifier.align(Alignment.TopEnd), compact = maxWidth.value < CORNER_COMPACT_BELOW_DP)
                 } else FullscreenTile(item, valueOf(item.key), su, tu, text = if (item.key == DRIVE_GEAR) gearLabel else null,
                     stale = item.key in stale, modifier = modifier)
             }
@@ -207,17 +210,20 @@ fun FullscreenTile(item: Item, v: Double?, su: SpeedUnit, tu: TempUnit, modifier
     val col = (if (neutral) MaterialTheme.colorScheme.onSurface else statusColor(st)).let { if (stale) it.copy(alpha = 0.45f) else it }
     Card(modifier, shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = ex.card),
         border = BorderStroke(ex.borderWidth.dp, ex.border)) {
+      BoxWithConstraints(Modifier.fillMaxSize()) {
+        // dar köşe kutusunda başlığa düğmelerin yanında yer kalmıyorsa (ad hiç görünmüyordu) başlık düğmelerin altına iner
+        val below = reserveTopEnd.width > 0.dp && maxWidth - 24.dp - reserveTopEnd.width < 56.dp
         Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
             // köşe düğmelerinin altındaki kutuda başlık sağda düğmelere yer bırakır, değer düğmelerin altından başlar.
             // Uzun ad kelime sınırında kesilip yanıltıcı kısalmasın ("Sürüş Mesafesi" → "Sürüş"): tek satır + "…".
             Text(item.name, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(end = reserveTopEnd.width).heightIn(min = (reserveTopEnd.height - 4.dp).coerceAtLeast(0.dp)))
+                modifier = if (below) Modifier.padding(top = (reserveTopEnd.height - 4.dp).coerceAtLeast(0.dp))
+                    else Modifier.padding(end = reserveTopEnd.width).heightIn(min = (reserveTopEnd.height - 4.dp).coerceAtLeast(0.dp)))
             BoxWithConstraints(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                 val density = LocalDensity.current
-                // birim, değerin ~%30'u boyunda: genişlik hesabında yaklaşık yarım karakter sayılır
-                val chars = txt.length + if (unit.isEmpty()) 0f else unit.length * 0.3f + 0.3f
-                val sizeDp = fitValueSize(maxWidth.value, maxHeight.value, chars)
+                // birim değerin ~%30'u boyunda (en az 12 dp); değer + birim kutu genişliğine sığar (bkz. fullscreenValueSize)
+                val sizeDp = fullscreenValueSize(maxWidth.value, maxHeight.value, txt.length, unit.length)
                 val valueSize = with(density) { sizeDp.dp.toSp() }
                 val unitSize = with(density) { (sizeDp * 0.3f).coerceAtLeast(12f).dp.toSp() }
                 Row(verticalAlignment = Alignment.Bottom) {
@@ -226,6 +232,7 @@ fun FullscreenTile(item: Item, v: Double?, su: SpeedUnit, tu: TempUnit, modifier
                 }
             }
         }
+      }
     }
 }
 

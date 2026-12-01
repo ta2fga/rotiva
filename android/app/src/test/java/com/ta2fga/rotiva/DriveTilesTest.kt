@@ -10,6 +10,8 @@ import com.ta2fga.rotiva.core.buildCatalog
 import com.ta2fga.rotiva.core.GRID_UNITS
 import com.ta2fga.rotiva.core.TileSize
 import com.ta2fga.rotiva.core.decodeTileSizes
+import com.ta2fga.rotiva.core.driveEditButtonDp
+import com.ta2fga.rotiva.core.driveTileText
 import com.ta2fga.rotiva.core.decodeTiles
 import com.ta2fga.rotiva.core.defaultTileSize
 import com.ta2fga.rotiva.core.driveValueSize
@@ -218,5 +220,38 @@ class DriveTilesTest {
         assertEquals(100f / (4 * 0.6f), fitWidth(120f, 100f, 4f), 1e-4f)
         assertEquals(14f, fitWidth(40f, 10f, 4f), 0f)
         assertEquals(14f, fitWidth(40f, -5f, 4f), 0f)
+    }
+
+    // Hata: sığdırma dp ile yapılıp sp olarak kullanılıyordu; sistem yazı ölçeği 1,3 iken Küçük kutuda değer + birim
+    // taşıyor, birim iki satıra kırılıyordu ("d/" + "dk"). 320 dp telefonda Küçük kutuda birim kesiliyordu ("d/c").
+    @Test fun valueAndUnitFitWithFontScale() {
+        for (fs in listOf(1f, 1.3f, 2f)) for (inner in listOf(64f, 94f, 150f, 330f)) for (sz in TileSize.entries)
+            for ((ref, uc) in listOf(4 to 4, 5 to 2, 3 to 4, 1 to 0)) {
+                val t = driveTileText(sz, 6, inner, refChars = ref, unitChars = uc, fontScale = fs)
+                val valueDp = t.valueSp * fs
+                val unitDp = if (uc == 0) 0f else 8f + uc * t.unitSp * fs * 0.6f
+                if (valueDp > 12f * fs + 1e-3f) assertTrue("fs=$fs inner=$inner $sz $ref/$uc $t", valueDp * 0.6f * ref + unitDp <= inner + 1e-3f)
+                assertTrue(t.valueSp <= (if (sz == TileSize.L) 120f else 56f) + 1e-3f)
+            }
+        // 320 dp telefon, Küçük kutu (iç ~64 dp): "4850 d/dk" sığar (küçük birimle)
+        val t = driveTileText(TileSize.S, 9, 64f, 4, 4)
+        assertEquals(12f, t.unitSp, 0f)
+        assertTrue("$t", t.valueSp * 0.6f * 4 + 6f + 4 * 12f * 0.6f <= 64f)       // 2 dp pay hariç sığar (alt sınır 12)
+        // geniş kutuda yazı ölçeği hedef boyu değiştirmez (sp aynı, ekranda ölçekle büyür)
+        assertEquals(120f, driveTileText(TileSize.L, 6, 1000f, 3, 4, 1.3f).valueSp, 1e-3f)
+        assertEquals(24f, driveTileText(TileSize.L, 6, 1000f, 3, 4, 1.3f).unitSp, 0f)
+    }
+
+    // Hata: 320 dp telefonda Küçük kutunun iç genişliği (~64 dp) iki 36 dp düğmeye yetmiyor, ikinci düğme 28 dp'ye
+    // eziliyordu.
+    @Test fun editButtonsNeverSqueezed() {
+        for (inner in listOf(40f, 64f, 72f, 100f, 159f, 160f, 192f, 400f)) {
+            val b = driveEditButtonDp(inner)
+            assertTrue("inner=$inner b=$b", if (inner >= 4 * b) true else 2 * b <= inner + 1e-3f)
+            assertTrue(b <= 48f)
+        }
+        assertEquals(48f, driveEditButtonDp(200f), 0f)
+        assertEquals(36f, driveEditButtonDp(100f), 0f)
+        assertEquals(32f, driveEditButtonDp(64f), 0f)
     }
 }

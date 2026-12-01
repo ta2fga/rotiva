@@ -5,6 +5,7 @@ import com.ta2fga.rotiva.core.FullscreenPlan
 import com.ta2fga.rotiva.core.TileSize
 import com.ta2fga.rotiva.core.defaultTileSize
 import com.ta2fga.rotiva.core.fitValueSize
+import com.ta2fga.rotiva.core.fullscreenValueSize
 import com.ta2fga.rotiva.core.fmtElapsed
 import com.ta2fga.rotiva.core.fullscreenPlan
 import com.ta2fga.rotiva.core.rowWeight
@@ -110,5 +111,17 @@ class DriveFullscreenTest {
         assertEquals("59:59", fmtElapsed(3599.0))
         assertEquals("1:00:00", fmtElapsed(3600.0))
         assertEquals("2:03:04", fmtElapsed(7384.0))
+    }
+
+    // Hata: birimin 12 dp alt sınırı hesaba katılmadığından dar (Küçük) kutuda birim kesiliyordu ("km/s" → "km/").
+    @Test fun fullscreenValueAndUnitFitWidth() {
+        for (w in listOf(72f, 96f, 140f, 300f, 600f)) for ((n, u) in listOf(3 to 4, 6 to 2, 5 to 2, 1 to 0, 4 to 4)) {
+            val s = fullscreenValueSize(w, 1000f, n, u)
+            val need = n * 0.62f * s + if (u == 0) 0f else 6f + u * 0.55f * maxOf(12f, 0.3f * s)
+            if (s > 14f + 1e-3f) assertTrue("w=$w n=$n u=$u s=$s need=$need", need <= w + 1e-2f)
+        }
+        assertEquals(80f, fullscreenValueSize(1000f, 100f, 2, 2), 0.01f)       // yükseklik sınırlar
+        assertEquals(14f, fullscreenValueSize(0f, 100f, 3, 2), 0.01f)
+        assertEquals(200f, fullscreenValueSize(5000f, 5000f, 1, 0), 0.01f)
     }
 }
