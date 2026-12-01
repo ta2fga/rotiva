@@ -355,4 +355,168 @@ class GearTest {
         // vites sayısıyla uyuşmayan oran dizisi geçersiz sayılır
         assertArrayEquals(defaultRatios(6), GearEstimator(doubleArrayOf(9.2, 17.5, 26.9, 36.2, 46.3), nGears = 6).ratios, 0.0)
     }
+
+    // --- boşa alma (debriyaj + boşta kayma): ayrı zamanlı devir/hız okumaları (tests/test_trip.py NeutralTest ile aynı)
+
+    private val X125 = scaled(1.25)
+    private val BE4 = doubleArrayOf(7.73, 14.29, 23.11, 32.50, 40.47)
+    private val IDLE = 830.0
+
+    /** Evre: tür ve parametreler (bkz. [Car]). */
+    private class Ph(val k: String, val a: Double = 0.0, val b: Double = 0.0, val c: Double = 0.0)
+
+    /**
+     * 10 ms adımlı basit araç: tl = (t, devir, hız), ev = evre başlangıçları. Evreler: stop(s), acc(vites, v, a) (1. viteste
+     * kalkışta kavrama kaydırır), cruise(s), egdec(v, a) viteste motor freni, shift(yeni, debriyaj_s) (debriyaj basılıyken
+     * devir rölantiye söner), neutral(v, a) debriyaj + boşta kayma (devir rölantiye söner).
+     */
+    private inner class Car(ratios: DoubleArray, phases: List<Ph>, tau: Double = 0.25) {
+        val tl = ArrayList<Triple<Double, Double, Double>>()
+        val ev = HashMap<String, Double>()
+        val T: Double
+        init {
+            var v = 0.0; var rpm = IDLE; var g = 0; var t = 0.0; val dt = 0.01
+            for (ph in phases) {
+                ev[ph.k] = t
+                var n = 0
+                while (true) {
+                    when (ph.k) {
+                        "stop" -> { if (n * dt >= ph.a) break; v = 0.0; g = 0; rpm += (IDLE - rpm) * dt / tau }
+                        "acc" -> {
+                            if (v >= ph.b) break
+                            g = ph.a.toInt(); v = minOf(ph.b, v + ph.c * 3.6 * dt)
+                            rpm = maxOf(v / ratios[g - 1] * 1000, if (g == 1) 1150.0 else 0.0)
+                        }
+                        "cruise" -> { if (n * dt >= ph.a) break; rpm = v / ratios[g - 1] * 1000 }
+                        "egdec" -> { if (v <= ph.a) break; v = maxOf(ph.a, v - ph.b * 3.6 * dt); rpm = v / ratios[g - 1] * 1000 }
+                        "shift" -> {
+                            if (n * dt >= ph.b + 0.2) { g = ph.a.toInt(); break }
+                            if (n * dt < ph.b) { v -= 0.3 * 3.6 * dt; rpm += (IDLE - rpm) * dt / tau }
+                            else rpm += (v / ratios[ph.a.toInt() - 1] * 1000 - rpm) * minOf(1.0, dt / 0.06)   // kavrama bırakılıyor
+                        }
+                        "neutral" -> {
+                            if (v <= ph.a) { ev["stopped"] = t; break }
+                            g = 0; v = maxOf(ph.a, v - ph.b * 3.6 * dt); rpm += (IDLE - rpm) * dt / tau
+                        }
+                    }
+                    tl.add(Triple(t, rpm, v)); t += dt; n++
+                }
+            }
+            T = t
+        }
+        fun at(t: Double) = tl[Math.round(t / 0.01).toInt().coerceIn(0, tl.size - 1)]
+    }
+
+    /** Duruştan top vitese kadar ~2400 d/dk'da vites değiştirerek hızlanma; son viteste vEnd. */
+    private fun upto(ratios: DoubleArray, top: Int, vEnd: Double): List<Ph> {
+        val ph = arrayListOf(Ph("stop", 5.0))
+        for (g in 1..top) {
+            ph.add(Ph("acc", g.toDouble(), if (g == top) vEnd else ratios[g - 1] * 2.4, 1.6))
+            if (g < top) ph.add(Ph("shift", g + 1.0, 0.45))
+        }
+        return ph
+    }
+
+    /** (t, durum, hist toplamı, devir ölçüm anı ya da null) */
+    private data class Pub(val t: Double, val s: Int?, val h: Double, val tm: Double?)
+
+    /** Engine.pollLoop gibi: devir, hız (her istek 0,08..0,2 sn), ara sıra bir başka PID. */
+    private fun poll(car: Car, g: GearEstimator, seed: Long = 1): List<Pub> {
+        val rnd = java.util.Random(seed)
+        fun u() = 0.08 + rnd.nextDouble() * 0.12
+        var t = 1.0
+        val pub = ArrayList<Pub>()
+        while (t < car.T - 0.3) {
+            for (kind in 0..1) {
+                val d = u()
+                val (_, rpm, v) = car.at(t + d / 2)
+                if (kind == 0) g.pushRpm(t + d / 2, Math.round((rpm + rnd.nextGaussian() * 15) * 4) / 4.0)
+                else g.pushSpeed(t + d / 2, Math.round(v).toDouble())
+                t += d
+                pub.add(Pub(t, g.stateAt(t), g.hist.sum(), if (kind == 0) t - d / 2 else null))
+            }
+            if (rnd.nextInt(4) == 0) t += u()
+        }
+        return pub
+    }
+
+    /** Oranları öğrenilmiş (sabit) tahminci. */
+    private fun learnedEst(ratios: DoubleArray) = GearEstimator(ratios, IntArray(5) { 100 }, GearCfg(reestimateN = Int.MAX_VALUE))
+
+    /** Viteste giderken debriyaj + boşta kayarak kırmızıya: N, debriyajdan >= 0,15 sn sonraki ilk devir okumasıyla
+     *  (gecikme yalnızca devir okuma aralığına bağlı, <= 0,6 sn), sahte 4./5. ya da geçiş yok. */
+    @Test fun declutchCoastToRedLightIsNeutralAtOnce() {
+        var worst = 0.0
+        for (ratios in listOf(X125, BE4)) for ((gear, v0) in listOf(3 to 50.0, 3 to 60.0, 4 to 65.0, 5 to 80.0))
+            for (a in listOf(0.5, 1.0, 2.0)) for (seed in 1L..3L) {
+                val c = Car(ratios, upto(ratios, gear, v0) + listOf(Ph("cruise", 4.0), Ph("neutral", 0.0, a), Ph("stop", 2.0)))
+                val g = learnedEst(ratios)
+                val pub = poll(c, g, seed)
+                val td = c.ev["neutral"]!!; val ts = c.ev["stopped"]!!
+                val msg = "${ratios.joinToString()} $gear $v0 $a $seed"
+                val before = pub.filter { it.t >= td - 1.0 && it.t < td }.map { it.s }
+                assertTrue("$msg $before", before.isNotEmpty() && before.all { it == gear })
+                val tn = pub.first { it.t >= td && it.s == NEUTRAL }.t
+                val first = pub.first { it.tm != null && it.tm >= td + 0.15 }.t
+                worst = maxOf(worst, tn - td)
+                assertTrue("$msg ${tn - td}", tn <= first + 1e-9 && tn - td <= 0.6)
+                val after = pub.filter { it.t >= tn && it.t <= ts + 1.0 }.map { it.s }.toSet()
+                assertEquals(msg, setOf<Int?>(NEUTRAL), after)
+                assertEquals(msg, emptyList<Shift>(), g.shifts.filter { it.t >= td })
+                val h = pub.filter { it.t >= td && it.t <= ts }.map { it.h }
+                assertEquals(msg, h.first(), h.last(), 0.0)          // boşta kayma öğrenmeye girmez
+            }
+        assertTrue(worst > 0.0)
+    }
+
+    /** Viteste motor freni (devir hızı izliyor), sert fren dahil: vites korunur, N yok. */
+    @Test fun engineBrakingInGearStaysInGear() {
+        for (ratios in listOf(X125, BE4)) for (a in listOf(1.2, 4.5)) for (seed in 1L..3L) {
+            val c = Car(ratios, upto(ratios, 4, 70.0) + listOf(Ph("cruise", 3.0), Ph("egdec", ratios[3] * 1.15, a), Ph("cruise", 2.0)))
+            val g = learnedEst(ratios)
+            val seg = poll(c, g, seed).filter { it.t >= c.ev["egdec"]!! - 2.0 }.map { it.s }
+            assertTrue("$a $seed $seg", seg.isNotEmpty() && seg.all { it == 4 })
+        }
+    }
+
+    @Test fun upshiftsStillDetectedAndSlowClutchGivesNoFakeFifth() {
+        for (ratios in listOf(X125, BE4)) for (seed in 1L..3L) {
+            var c = Car(ratios, upto(ratios, 4, ratios[3] * 2.2) + listOf(Ph("cruise", 3.0)))
+            var g = learnedEst(ratios)
+            var pub = poll(c, g, seed)
+            assertEquals("$seed", listOf(1 to 2, 2 to 3, 3 to 4), g.shifts.map { it.fromGear to it.toGear })
+            assertFalse(pub.any { it.s == 5 })
+            // 3 -> 4 geçişinde debriyaj 1 sn basılı (devir rölantiye yaklaşır): sahte 5. yok
+            c = Car(ratios, upto(ratios, 3, ratios[2] * 2.0) + listOf(Ph("shift", 4.0, 1.0), Ph("acc", 4.0, ratios[3] * 2.0, 1.0), Ph("cruise", 4.0)))
+            g = learnedEst(ratios)
+            pub = poll(c, g, seed)
+            assertFalse("$seed", pub.any { it.s == 5 })
+            assertTrue((3 to 4) in g.shifts.map { it.fromGear to it.toGear })
+            assertEquals(4, pub.last().s)
+        }
+    }
+
+    @Test fun fifthLowRpmCruiseAndFirstGearCrawl() {
+        for (ratios in listOf(X125, BE4)) for (seed in 1L..3L) {
+            var c = Car(ratios, upto(ratios, 5, ratios[4] * 1.4) + listOf(Ph("egdec", ratios[4] * 1.15, 0.5), Ph("cruise", 15.0)))  // ~1150 d/dk
+            var seg = poll(c, learnedEst(ratios), seed).filter { it.t > c.ev["cruise"]!! + 1.0 }.map { it.s }
+            assertTrue("$seed $seg", seg.isNotEmpty() && seg.all { it == 5 })
+            c = Car(ratios, listOf(Ph("stop", 4.0), Ph("acc", 1.0, ratios[0] * IDLE / 1000, 1.0), Ph("cruise", 10.0)))   // 1. rölantide
+            seg = poll(c, learnedEst(ratios), seed).filter { it.t > c.T - 5.0 }.map { it.s }
+            assertTrue("$seed $seg", seg.isNotEmpty() && seg.all { it == 1 })
+        }
+    }
+
+    @Test fun idleRpmLearnedWhenStopped() {
+        val g = GearEstimator()
+        assertEquals(GearCfg().idleRpm, g.idleRpm, 0.0)
+        var t = 0.0
+        for (i in 0 until 20) { g.update(t, 760.0 + (i % 3) * 5, 0.0); t += 0.3 }
+        assertEquals(765.0, g.idleRpm, 6.0)
+        assertEquals(NEUTRAL, g.classify(900.0, 40.0))                 // 900 <= 765 + 150
+        assertNull(g.classify(940.0, 31.0))                            // 33: 4.-5. arası, öğrenilen rölanti bandı (915) dışında
+        assertEquals(NEUTRAL, GearEstimator().classify(940.0, 31.0))   // varsayılan rölantiyle (980) bandın içinde
+        repeat(40) { g.update(t, 1300.0, 0.0); t += 0.3 }              // soğuk motor / gaz: sınırlı
+        assertEquals(GearCfg().idleHi, g.idleRpm, 0.0)
+    }
 }

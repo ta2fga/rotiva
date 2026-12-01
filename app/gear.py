@@ -13,9 +13,18 @@ seçilir. Böylece gerçek oranlar varsayılandan çok farklı olsa da (ör. ×1
 
 Sınıflama toleransı komşu merkezler arasındaki (log) yarı aralığa göredir: merkezden yarı aralığın
 `gap_frac` kadarına kadar kabul edilir, tam ortadaki dar bant (debriyaj kaydırma/geçiş) tutarsızdır.
-Sonuç histerezisle yayınlanır: yeni vites ~0,5 sn ve en az 2 örnek sürmeli; tutarsız (debriyaj/geçiş)
-örneklerde son vites kısa süre korunur. "Boşta" (NEUTRAL) yalnızca duruyorken ya da hareket hâlinde rölantide
-oran uyuşmuyorsa verilir; veri yoksa/eskiyse sonuç bilinmiyor (None).
+Sonuç histerezisle yayınlanır: yeni vites ~0,5 sn ve en az 2 örnek (oranı kararlı) sürmeli; tutarsız
+(debriyaj/geçiş) örneklerde son vites kısa süre korunur. Veri yoksa/eskiyse sonuç bilinmiyor (None).
+
+Boşta / debriyaj (NEUTRAL) hemen (tek örnekle, histerezissiz) yayınlanır; vitese dönüş normal histerezisle. Kanıtlar:
+ - duruyor (hız < stop_speed);
+ - debriyaj basıldı: devir hızla düşerken oran (hız/devir) sıçrıyor, yani devir hızı izlemiyor. Ham devir akışında
+   (push_rpm, son iki hız örneğinden hız kestirimiyle) hizalı çifti beklemeden yakalanır; düşüş sırasında oran
+   3 -> 4 -> 5 merkezlerinden geçtiği için bu adımda vites adayı da oluşmaz;
+ - rölanti bandında (öğrenilen rölanti + idle_band) hareket: oran hiçbir vitese uymuyor, ya da yüksek bir vitese
+   (idle_gear_max üstü) uyuyor ama araç zaten o viteste değil (rölantide 4./5. viteste gitmek akla yatkın değil;
+   boşta kayarken hız düştükçe oran 5 -> 4 -> 3 merkezlerinden geçer), ya da pencerede hız değişirken devir sabit.
+Rölanti devri, dururken ölçülen devirlerin medyanıyla izlenir (kayda yazılmaz; varsayılan idle_rpm).
 
 İleri vites sayısı (4..7, ayar "Vites sayısı") GearEstimator(n=...) ile verilir; şekil default_ratios(n)'den gelir.
 Kayıtlı modelin vites sayısı ayardan farklıysa öğrenme atılır ve sıfırdan başlar."""
@@ -66,13 +75,25 @@ CFG = dict(
     tol_min=0.05,         # komşu tarafında en az bu kadar tolerans
     tol_speed_q=0.5,      # + bu/hız (OBD hızı tam sayı km/s)
     min_rpm=450,          # altı: motor çalışmıyor -> bilinmiyor
-    idle_rpm_max=1050,    # rölanti bandı
+    idle_rpm=830.0,       # varsayılan rölanti (dizel); dururken ölçülenlerin medyanıyla güncellenir
+    idle_band=150.0,      # rölanti bandı: devir <= rölanti + bu
+    idle_lo=600.0, idle_hi=1000.0,   # öğrenilen rölanti sınırları
+    idle_n=31, idle_min_n=5,         # rölanti medyanı: son bu kadar duruş örneği, en az bu kadarla
+    idle_gear_max=2,      # rölantide bu vitese kadar ağır akış olağan (1./2.); üstü ancak zaten o vitesteyken
     stop_speed=3.0,       # altı: duruyor -> boşta
     coast_speed=5.0,      # üstünde rölanti + uyumsuz oran -> boşta/debriyaj
     # zaman hizalama
     max_skew=0.35, max_bracket=1.5,
     # histerezis
     hold_s=0.5, hold_n=2, unknown_hold_s=2.0, stale_s=3.0,
+    cand_tol=0.05,        # aday vites örnekleri arasında oran (log) en fazla bu kadar (+ 1/hız) değişebilir
+    # debriyaj / boşta kayma kanıtı
+    decl_rate=500.0,      # devir en az bu hızla düşüyor (d/dk/sn) ...
+    decl_drop=0.15, decl_min=150.0,   # ... en az bu oranda ve bu kadar (d/dk) ...
+    decl_jump=0.12,       # ... ve oran (log) en az bu kadar (+ tol_speed_q/hız) yükseliyor: debriyaj basılı
+    decl_lag=0.3,         # sert frende hız okuması gecikebilir: pay = |hız değişimi/sn| * bu / hız
+    coast_win_s=1.2, coast_min_s=0.5,   # rölantide "devir hızı izlemiyor" penceresi
+    coast_dv=2.0, coast_rel=0.06,       # pencerede hız en az bu kadar (km/s) değişmeli, oran (log) en az bu kadar
     # öğrenme
     window_s=1.5, min_learn_rpm=1100, min_learn_speed=8.0,
     max_dspeed=8.0, max_drpm=1000, max_spread=0.03,  # hizalı örneklerde ivmelenme de öğretir; ölçüt oran dağılımı
@@ -228,9 +249,14 @@ class GearEstimator:
         self.win: deque = deque(maxlen=64)
         self.aligner = PairAligner(self.cfg["max_skew"], self.cfg["max_bracket"])
         self.state: Optional[int] = None       # 1..n, NEUTRAL, None (bilinmiyor)
+        self._recent: deque = deque(maxlen=32)  # son hizalı çiftler (boşta kayma penceresi)
+        self._speeds: deque = deque(maxlen=2)   # son ham hız örnekleri (push_speed)
+        self._last_rpm = None                   # son ham devir örneği (push_rpm)
+        self._idle: deque = deque(maxlen=self.cfg["idle_n"])   # dururken devirler
         self._cand = None
         self._cand_n = 0
         self._cand_t0 = 0.0
+        self._cand_r = 0.0                    # adayın ilk örneğindeki log oran
         self._last_consistent = -1e9
         self.last_pair_t = -1e9
         self.tracker = ShiftTracker(self.cfg["gap_reset_s"])
@@ -261,6 +287,20 @@ class GearEstimator:
     @property
     def neutral(self) -> bool:
         return self.state == NEUTRAL
+
+    @property
+    def idle_rpm(self) -> float:
+        """Rölanti devri: dururken ölçülenlerin medyanı (yeterli örnek yoksa varsayılan), sınırlı."""
+        c = self.cfg
+        if len(self._idle) < c["idle_min_n"]:
+            return c["idle_rpm"]
+        v = sorted(self._idle)
+        m = len(v) // 2
+        med = v[m] if len(v) % 2 else (v[m - 1] + v[m]) / 2
+        return min(c["idle_hi"], max(c["idle_lo"], med))
+
+    def _at_idle(self, rpm: float) -> bool:
+        return rpm <= self.idle_rpm + self.cfg["idle_band"]
 
     def state_at(self, now: float) -> Optional[int]:
         return None if now - self.last_pair_t > self.cfg["stale_s"] or now < self._mute_until else self.state
@@ -302,6 +342,9 @@ class GearEstimator:
         self.scale, self._pending = 1.0, 0
         self.win.clear()
         self.aligner.clear()
+        self._recent.clear()
+        self._speeds.clear()
+        self._last_rpm = None
         self.state, self._cand, self._cand_n = None, None, 0
         self._mute_until = self.last_pair_t + self.cfg["gap_reset_s"] + 0.5
         self.dirty = True
@@ -356,9 +399,69 @@ class GearEstimator:
         i, d = self._nearest(speed / (rpm / 1000.0))
         if abs(d) <= self._tol(i, d) + c["tol_speed_q"] / speed:
             return i + 1
-        if rpm <= c["idle_rpm_max"] and speed >= c["coast_speed"]:
+        if self._at_idle(rpm) and speed >= c["coast_speed"]:
             return NEUTRAL
         return None
+
+    def _clutch(self, t: float, rpm: float, speed: float, raw, prev) -> bool:
+        """Hizalı çiftte debriyaj/boşta kanıtı (sınıflama bir vites dese bile). prev: önceki hizalı çift."""
+        c = self.cfg
+        if rpm < c["min_rpm"] or speed < c["coast_speed"]:
+            return False
+        # devir hızla düşüyor, oran sıçrıyor (devir hızı izlemiyor): debriyaj basıldı. Zaten boştaysa gerekmez: geçişte
+        # yeni vitese oturan ilk örnek (devir hâlâ düşerken) aday sayılabilsin.
+        if self.state != NEUTRAL and prev is not None and 0 < t - prev[0] <= 1.0 and prev[2] > 0 and prev[1] >= c["min_rpm"]:
+            if self._jump(t - prev[0], prev[1], rpm, prev[2], speed):
+                return True
+        if not self._at_idle(rpm):
+            return False
+        # rölantide yüksek vites: ancak araç zaten o viteste ise (devir hızla birlikte rölantiye indiyse)
+        if raw is not None and raw > c["idle_gear_max"] and raw != self.state:
+            return True
+        old = next((p for p in self._recent if t - p[0] <= c["coast_win_s"]), None)
+        if old is None or t - old[0] < c["coast_min_s"] or old[2] <= 0:
+            return self.state == NEUTRAL            # henüz pencere yok: boştaysa boşta kalır
+        # rölantide pencere boyunca hız değişiyor ama devir izlemiyor: boşta kayma (oran değişimi; uçlardaki tam sayı
+        # hız yuvarlaması için + 1/hız pay). Örnek hâlâ mevcut vitese uyuyorsa (viteste rölantiye inildi) uygulanmaz.
+        if (raw != self.state and abs(speed - old[2]) >= c["coast_dv"]
+                and abs(math.log(speed / old[2]) - math.log(rpm / old[1])) >= c["coast_rel"] + 1.0 / speed):
+            return True
+        # boştayken rölantide hız düşmeye devam ediyor: vitese geçilmedi (viteste rölantide hız düşemez)
+        return self.state == NEUTRAL and speed < old[2]
+
+    def _jump(self, dt: float, rp: float, rpm: float, vp: float, v: float) -> bool:
+        """dt sürede devir rp -> rpm hızla düşerken hız vp -> v aynı oranda düşmedi (oran sıçradı): debriyaj."""
+        c = self.cfg
+        if (rp - rpm) / dt < c["decl_rate"] or rp - rpm < max(c["decl_min"], c["decl_drop"] * rp):
+            return False
+        lag = abs(v - vp) / dt * c["decl_lag"] / v
+        return math.log(v / rpm) - math.log(vp / rp) >= c["decl_jump"] + c["tol_speed_q"] / v + lag
+
+    def _speed_at(self, x: float):
+        """Son iki ham hız örneğinden x anındaki hız (doğrusal iç/dış kestirim, en fazla 0,6 sn dışarı)."""
+        s = self._speeds
+        if not s:
+            return None
+        t2, v2 = s[-1]
+        if len(s) < 2 or not 0 < t2 - s[0][0] <= 1.5:
+            return v2 if abs(x - t2) <= 0.6 else None
+        t1, v1 = s[0]
+        if x > t2 + 0.6 or x < t1 - 0.6:
+            return None
+        return v1 + (v2 - v1) * (x - t1) / (t2 - t1)
+
+    def _declutch(self, t: float, rpm: float) -> bool:
+        """Ham devir akışında debriyaj: devir hızla düşüyor, hız (kestirim) aynı oranda düşmüyor."""
+        c, lr = self.cfg, self._last_rpm
+        if self.state == NEUTRAL or lr is None or rpm < c["min_rpm"]:
+            return False
+        tp, rp = lr
+        if not 0 < t - tp <= 1.0:
+            return False
+        vt, vp = self._speed_at(t), self._speed_at(tp)
+        if vt is None or vp is None or vt < c["coast_speed"] or vp <= 0:
+            return False
+        return self._jump(t - tp, rp, rpm, vp, vt)
 
     # --- öğrenme
     def _learn(self, t: float):
@@ -529,9 +632,14 @@ class GearEstimator:
     def push_rpm(self, t: float, rpm: float) -> Optional[int]:
         for pt, r, s in self.aligner.push_rpm(t, rpm):
             self._step(pt, r, s)
+        if self._declutch(t, rpm):              # hizalı çifti beklemeden: debriyaj -> hemen boşta
+            self.state, self._cand, self._cand_n = NEUTRAL, None, 0
+            self._last_consistent = t
+        self._last_rpm = (t, rpm)
         return self.gear
 
     def push_speed(self, t: float, speed: float) -> Optional[int]:
+        self._speeds.append((t, speed))
         for pt, r, s in self.aligner.push_speed(t, speed):
             self._step(pt, r, s)
         return self.gear
@@ -551,7 +659,15 @@ class GearEstimator:
             self._learn(t)
         else:
             self.win.clear()
+        if speed < 1.0 and rpm >= c["min_rpm"]:
+            self._idle.append(rpm)                   # duruyor: rölanti devri
         raw = self.classify(rpm, speed)
+        prev = self._recent[-1] if self._recent else None
+        if raw != NEUTRAL and self._clutch(t, rpm, speed, raw, prev):
+            raw = NEUTRAL
+        self._recent.append((t, rpm, speed))
+        while self._recent and t - self._recent[0][0] > c["coast_win_s"] + 0.5:
+            self._recent.popleft()
         if raw is None:
             self._cand, self._cand_n = None, 0
             if self.state is not None and t - self._last_consistent > c["unknown_hold_s"]:
@@ -560,11 +676,15 @@ class GearEstimator:
             self._last_consistent = t
             if raw == self.state:
                 self._cand, self._cand_n = None, 0
+            elif raw == NEUTRAL:                     # boşta/debriyaj: histerezissiz, hemen
+                self.state, self._cand, self._cand_n = NEUTRAL, None, 0
             else:
-                if raw == self._cand:
+                lr = math.log(speed / (rpm / 1000.0))
+                # aday yalnızca oranı kararlıysa birikir (debriyaj bırakılırken/devir sönerken geçici bantlar sayılmaz)
+                if raw == self._cand and abs(lr - self._cand_r) <= c["cand_tol"] + 1.0 / speed:
                     self._cand_n += 1
                 else:
-                    self._cand, self._cand_n, self._cand_t0 = raw, 1, t
+                    self._cand, self._cand_n, self._cand_t0, self._cand_r = raw, 1, t, lr
                 if self._cand_n >= c["hold_n"] and (self.state is None or t - self._cand_t0 >= c["hold_s"]):
                     self.state, self._cand, self._cand_n = raw, None, 0
         self.tracker.update(t, rpm, self.gear)

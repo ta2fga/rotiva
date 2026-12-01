@@ -27,9 +27,18 @@ import kotlin.math.sqrt
  *
  * Sınıflama toleransı komşu merkezler arası log yarı aralığa göredir ([GearCfg.gapFrac]); tam ortadaki dar
  * bant (debriyaj kaydırma) tutarsızdır. Sonuç histerezisle
- * yayınlanır: yeni vites ~0,5 sn ve en az 2 örnek sürmeli; tutarsız (debriyaj/geçiş) örneklerde son vites
- * kısa süre korunur. "Boşta" yalnızca gerçekten tutarsızlık varsa (duruyor ya da hareket hâlinde rölanti)
- * verilir; veri yoksa/eskiyse sonuç "bilinmiyor"dur.
+ * yayınlanır: yeni vites ~0,5 sn ve en az 2 örnek (oranı kararlı) sürmeli; tutarsız (debriyaj/geçiş) örneklerde son
+ * vites kısa süre korunur. Veri yoksa/eskiyse sonuç "bilinmiyor"dur.
+ *
+ * Boşta / debriyaj ([NEUTRAL]) hemen (tek örnekle, histerezissiz) yayınlanır; vitese dönüş normal histerezisle. Kanıtlar:
+ *  - duruyor (hız < stopSpeed);
+ *  - debriyaj basıldı: devir hızla düşerken oran (hız/devir) sıçrıyor, yani devir hızı izlemiyor. Ham devir akışında
+ *    ([pushRpm], son iki hız örneğinden hız kestirimiyle) hizalı çifti beklemeden yakalanır; düşüş sırasında oran
+ *    3 -> 4 -> 5 merkezlerinden geçtiği için bu adımda vites adayı da oluşmaz;
+ *  - rölanti bandında (öğrenilen rölanti + idleBand) hareket: oran hiçbir vitese uymuyor, ya da yüksek bir vitese
+ *    (idleGearMax üstü) uyuyor ama araç zaten o viteste değil (rölantide 4./5. viteste gitmek akla yatkın değil;
+ *    boşta kayarken hız düştükçe oran 5 -> 4 -> 3 merkezlerinden geçer), ya da pencerede hız değişirken devir sabit.
+ * Rölanti devri, dururken ölçülen devirlerin medyanıyla izlenir (kayda yazılmaz; varsayılan idleRpm).
  *
  * Vites sayısı (4..7, kullanıcı ayarı "Vites sayısı") [GearEstimator.n] ile verilir; şekil [defaultRatios]
  * dizisinden gelir. Kayıtlı modelin vites sayısı ayardan farklıysa öğrenme atılır ve sıfırdan başlar.
@@ -74,7 +83,11 @@ data class GearCfg(
     val tolMin: Double = 0.05,         // komşu tarafında en az bu kadar tolerans
     val tolSpeedQ: Double = 0.5,       // + tolSpeedQ/hız (OBD hızı tam sayı km/s)
     val minRpm: Double = 450.0,        // altı: motor çalışmıyor -> bilinmiyor
-    val idleRpmMax: Double = 1050.0,   // rölanti bandı (dizel ~800-850)
+    val idleRpm: Double = 830.0,       // varsayılan rölanti (dizel); dururken ölçülenlerin medyanıyla güncellenir
+    val idleBand: Double = 150.0,      // rölanti bandı: devir <= rölanti + bu
+    val idleLo: Double = 600.0, val idleHi: Double = 1000.0,   // öğrenilen rölanti sınırları
+    val idleN: Int = 31, val idleMinN: Int = 5,                // rölanti medyanı: son bu kadar duruş örneği, en az bu kadarla
+    val idleGearMax: Int = 2,          // rölantide bu vitese kadar ağır akış olağan (1./2.); üstü ancak zaten o vitesteyken
     val stopSpeed: Double = 3.0,       // altı: duruyor -> boşta
     val coastSpeed: Double = 5.0,      // üstünde rölanti + uyumsuz oran -> boşta/debriyaj
     // zaman hizalama
@@ -82,8 +95,16 @@ data class GearCfg(
     val maxBracket: Double = 1.5,      // enterpolasyon için iki devir örneği arası en fazla (sn)
     // histerezis
     val holdS: Double = 0.5, val holdN: Int = 2,
+    val candTol: Double = 0.05,        // aday vites örnekleri arasında oran (log) en fazla bu kadar (+ 1/hız) değişebilir
     val unknownHoldS: Double = 2.0,    // tutarsız örneklerde son durumu koruma süresi
     val staleS: Double = 3.0,          // bu süre hizalı örnek gelmezse bilinmiyor
+    // debriyaj / boşta kayma kanıtı
+    val declRate: Double = 500.0,      // devir en az bu hızla düşüyor (d/dk/sn) ...
+    val declDrop: Double = 0.15, val declMin: Double = 150.0,   // ... en az bu oranda ve bu kadar (d/dk) ...
+    val declJump: Double = 0.12,       // ... ve oran (log) en az bu kadar (+ tolSpeedQ/hız) yükseliyor: debriyaj basılı
+    val declLag: Double = 0.3,         // sert frende hız okuması gecikebilir: pay = |hız değişimi/sn| * bu / hız
+    val coastWinS: Double = 1.2, val coastMinS: Double = 0.5,  // rölantide "devir hızı izlemiyor" penceresi
+    val coastDv: Double = 2.0, val coastRel: Double = 0.06,    // pencerede hız en az bu kadar (km/s), oran (log) en az bu kadar değişmeli
     // öğrenme
     val windowS: Double = 1.5, val minLearnRpm: Double = 1100.0, val minLearnSpeed: Double = 8.0,
     val maxDSpeed: Double = 8.0, val maxDRpm: Double = 1000.0, val maxSpread: Double = 0.03,
@@ -219,6 +240,11 @@ class GearEstimator(
     private var cand: Int? = null
     private var candN = 0
     private var candT0 = 0.0
+    private var candR = 0.0                          // adayın ilk örneğindeki log oran
+    private val recent = ArrayDeque<Triple<Double, Double, Double>>()   // son hizalı çiftler (boşta kayma penceresi)
+    private val speeds = ArrayDeque<Pair<Double, Double>>()             // son iki ham hız örneği ([pushSpeed])
+    private var lastRpm: Pair<Double, Double>? = null                   // son ham devir örneği ([pushRpm])
+    private val idleBuf = ArrayDeque<Double>()                          // dururken devirler
     private var lastConsistentT = -1e9
     var lastPairT = -1e9
         private set
@@ -233,6 +259,17 @@ class GearEstimator(
     /** Kayıt/puanlama için vites (boşta ve bilinmiyor = null). */
     val gear: Int? get() = state?.takeIf { it >= 1 && lastPairT >= muteUntil }
     val neutral: Boolean get() = state == NEUTRAL
+
+    /** Rölanti devri: dururken ölçülenlerin medyanı (yeterli örnek yoksa varsayılan), sınırlı. */
+    val idleRpm: Double @Synchronized get() {
+        if (idleBuf.size < cfg.idleMinN) return cfg.idleRpm
+        val v = idleBuf.sorted()
+        val m = v.size / 2
+        val med = if (v.size % 2 == 1) v[m] else (v[m - 1] + v[m]) / 2
+        return minOf(cfg.idleHi, maxOf(cfg.idleLo, med))
+    }
+
+    private fun atIdle(rpm: Double) = rpm <= idleRpm + cfg.idleBand
     val shifts get() = tracker.shifts
 
     /** Akla yatkın şanzıman: aralık içinde, artan, ardışık adımlar makul (varsayılana bağlı DEĞİL). */
@@ -265,6 +302,7 @@ class GearEstimator(
         ratios = defaultRatios(n); counts = IntArray(n); dirty = true
         hist = DoubleArray(nb); scale = 1.0; pending = 0
         win.clear(); aligner.clear(); state = null; cand = null; candN = 0
+        recent.clear(); speeds.clear(); lastRpm = null
         muteUntil = lastPairT + cfg.gapResetS + 0.5
     }
 
@@ -318,8 +356,54 @@ class GearEstimator(
         if (speed < cfg.stopSpeed) return NEUTRAL
         val (i, d) = nearest(speed / (rpm / 1000.0))
         if (abs(d) <= tolAt(i, d) + cfg.tolSpeedQ / speed) return i + 1
-        if (rpm <= cfg.idleRpmMax && speed >= cfg.coastSpeed) return NEUTRAL
+        if (atIdle(rpm) && speed >= cfg.coastSpeed) return NEUTRAL
         return null
+    }
+
+    /** Hizalı çiftte debriyaj/boşta kanıtı (sınıflama bir vites dese bile). [prev]: önceki hizalı çift. */
+    private fun clutch(t: Double, rpm: Double, speed: Double, raw: Int?, prev: Triple<Double, Double, Double>?): Boolean {
+        if (rpm < cfg.minRpm || speed < cfg.coastSpeed) return false
+        // devir hızla düşüyor, oran sıçrıyor (devir hızı izlemiyor): debriyaj basıldı. Zaten boştaysa gerekmez: geçişte
+        // yeni vitese oturan ilk örnek (devir hâlâ düşerken) aday sayılabilsin.
+        if (state != NEUTRAL && prev != null && t - prev.first > 0 && t - prev.first <= 1.0 && prev.third > 0 &&
+            prev.second >= cfg.minRpm && jump(t - prev.first, prev.second, rpm, prev.third, speed)) return true
+        if (!atIdle(rpm)) return false
+        // rölantide yüksek vites: ancak araç zaten o viteste ise (devir hızla birlikte rölantiye indiyse)
+        if (raw != null && raw > cfg.idleGearMax && raw != state) return true
+        val old = recent.firstOrNull { t - it.first <= cfg.coastWinS }
+        if (old == null || t - old.first < cfg.coastMinS || old.third <= 0) return state == NEUTRAL   // pencere yok: boştaysa boşta kalır
+        // rölantide pencere boyunca hız değişiyor ama devir izlemiyor: boşta kayma (oran değişimi; uçlardaki tam sayı
+        // hız yuvarlaması için + 1/hız pay). Örnek hâlâ mevcut vitese uyuyorsa (viteste rölantiye inildi) uygulanmaz.
+        if (raw != state && abs(speed - old.third) >= cfg.coastDv &&
+            abs(ln(speed / old.third) - ln(rpm / old.second)) >= cfg.coastRel + 1.0 / speed) return true
+        // boştayken rölantide hız düşmeye devam ediyor: vitese geçilmedi (viteste rölantide hız düşemez)
+        return state == NEUTRAL && speed < old.third
+    }
+
+    /** dt sürede devir rp -> rpm hızla düşerken hız vp -> v aynı oranda düşmedi (oran sıçradı): debriyaj. */
+    private fun jump(dt: Double, rp: Double, rpm: Double, vp: Double, v: Double): Boolean {
+        if ((rp - rpm) / dt < cfg.declRate || rp - rpm < maxOf(cfg.declMin, cfg.declDrop * rp)) return false
+        val lag = abs(v - vp) / dt * cfg.declLag / v
+        return ln(v / rpm) - ln(vp / rp) >= cfg.declJump + cfg.tolSpeedQ / v + lag
+    }
+
+    /** Son iki ham hız örneğinden [x] anındaki hız (doğrusal iç/dış kestirim, en fazla 0,6 sn dışarı). */
+    private fun speedAt(x: Double): Double? {
+        val (t2, v2) = speeds.lastOrNull() ?: return null
+        val (t1, v1) = speeds.first()
+        if (speeds.size < 2 || !(t2 - t1 > 0 && t2 - t1 <= 1.5)) return if (abs(x - t2) <= 0.6) v2 else null
+        if (x > t2 + 0.6 || x < t1 - 0.6) return null
+        return v1 + (v2 - v1) * (x - t1) / (t2 - t1)
+    }
+
+    /** Ham devir akışında debriyaj: devir hızla düşüyor, hız (kestirim) aynı oranda düşmüyor. */
+    private fun declutch(t: Double, rpm: Double): Boolean {
+        val (tp, rp) = lastRpm ?: return false
+        if (state == NEUTRAL || rpm < cfg.minRpm || !(t - tp > 0 && t - tp <= 1.0)) return false
+        val vt = speedAt(t) ?: return false
+        val vp = speedAt(tp) ?: return false
+        if (vt < cfg.coastSpeed || vp <= 0) return false
+        return jump(t - tp, rp, rpm, vp, vt)
     }
 
     private fun learn(t: Double) {
@@ -474,11 +558,17 @@ class GearEstimator(
     /** Zaman damgalı devir örneği (ayrı okunan hız ile hizalanır). */
     @Synchronized fun pushRpm(t: Double, rpm: Double): Int? {
         for ((pt, r, s) in aligner.pushRpm(t, rpm)) step(pt, r, s)
+        if (declutch(t, rpm)) {                      // hizalı çifti beklemeden: debriyaj -> hemen boşta
+            state = NEUTRAL; cand = null; candN = 0
+            lastConsistentT = t
+        }
+        lastRpm = t to rpm
         return gear
     }
 
     /** Zaman damgalı hız örneği. */
     @Synchronized fun pushSpeed(t: Double, speed: Double): Int? {
+        speeds.addLast(t to speed); while (speeds.size > 2) speeds.removeFirst()
         for ((pt, r, s) in aligner.pushSpeed(t, speed)) step(pt, r, s)
         return gear
     }
@@ -497,15 +587,25 @@ class GearEstimator(
             while (win.size > 64) win.removeFirst()
             learn(t)
         } else win.clear()
-        val raw = classify(rpm, speed)
+        if (speed < 1.0 && rpm >= cfg.minRpm) {     // duruyor: rölanti devri
+            idleBuf.addLast(rpm); while (idleBuf.size > cfg.idleN) idleBuf.removeFirst()
+        }
+        var raw = classify(rpm, speed)
+        if (raw != NEUTRAL && clutch(t, rpm, speed, raw, recent.lastOrNull())) raw = NEUTRAL
+        recent.addLast(Triple(t, rpm, speed))
+        while (recent.size > 32 || (recent.isNotEmpty() && t - recent.first().first > cfg.coastWinS + 0.5)) recent.removeFirst()
         if (raw == null) {
             cand = null; candN = 0
             if (state != null && t - lastConsistentT > cfg.unknownHoldS) state = null
         } else {
             lastConsistentT = t
             if (raw == state) { cand = null; candN = 0 }
+            else if (raw == NEUTRAL) { state = NEUTRAL; cand = null; candN = 0 }   // boşta/debriyaj: histerezissiz, hemen
             else {
-                if (raw == cand) candN++ else { cand = raw; candN = 1; candT0 = t }
+                val lr = ln(speed / (rpm / 1000.0))
+                // aday yalnızca oranı kararlıysa birikir (debriyaj bırakılırken/devir sönerken geçici bantlar sayılmaz)
+                if (raw == cand && abs(lr - candR) <= cfg.candTol + 1.0 / speed) candN++
+                else { cand = raw; candN = 1; candT0 = t; candR = lr }
                 if (candN >= cfg.holdN && (state == null || t - candT0 >= cfg.holdS)) { state = raw; cand = null; candN = 0 }
             }
         }
