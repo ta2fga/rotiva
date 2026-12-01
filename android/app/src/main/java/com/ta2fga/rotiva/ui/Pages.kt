@@ -5,6 +5,17 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Dp
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,7 +29,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
@@ -293,6 +303,7 @@ fun PageDrive(onOpenConnect: () -> Unit, fullscreen: Boolean = false, onFullscre
     val su by p.speedUnit.collectAsStateWithLifecycle()
     val tu by p.tempUnit.collectAsStateWithLifecycle()
     val tiles by p.driveTiles.collectAsStateWithLifecycle()
+    val tileSizes by p.driveTileSizes.collectAsStateWithLifecycle()
     val values by Engine.values.collectAsStateWithLifecycle()
     val stale by Engine.stale.collectAsStateWithLifecycle()
     var confirm by remember { mutableStateOf(false) }
@@ -302,6 +313,8 @@ fun PageDrive(onOpenConnect: () -> Unit, fullscreen: Boolean = false, onFullscre
     val shown = tiles.mapNotNull { byKey[it] }                     // bilinmeyen anahtarlar sessizce atlanır
     // Düzenlemeler her zaman güncel kayıt üzerinden (art arda dokunuşlar kaybolmasın) ve yalnızca bilinen anahtarlarla
     fun edit(op: (List<String>) -> List<String>) = p.setDriveTiles(editTiles(p.driveTiles.value, byKey.keys, op))
+    fun resize(key: String, size: TileSize) =
+        p.setDriveTiles(editTiles(p.driveTiles.value, byKey.keys) { it }, setTileSize(p.driveTileSizes.value, key, size))
     val dv = driveValues(live, trip)
     fun valueOf(k: String): Double? = if (k in dv) dv[k] else values[k]
     val view = LocalView.current
@@ -314,14 +327,14 @@ fun PageDrive(onOpenConnect: () -> Unit, fullscreen: Boolean = false, onFullscre
         LaunchedEffect(Unit) { editing = false; picking = false; confirm = false }
         BackHandler { onFullscreen(false) }
         ImmersiveMode()
-        DriveFullscreen(shown, ::valueOf, live.gearLabel, stale, su, tu, trip, onExit = { onFullscreen(false) })
+        DriveFullscreen(shown, shown.map { tileSize(it.key, tileSizes) }, ::valueOf, live.gearLabel, stale, su, tu, trip, onExit = { onFullscreen(false) })
         return
     }
 
     Column(Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End), verticalAlignment = Alignment.CenterVertically) {
             if (editing) {
-                TextButton(onClick = { p.setDriveTiles(DEFAULT_DRIVE_TILES) }) { Text("Varsayılan") }
+                TextButton(onClick = { p.setDriveTiles(DEFAULT_DRIVE_TILES, emptyMap()) }) { Text("Varsayılan") }
                 OutlinedButton(onClick = { picking = true }) { Text("Değer seç") }
                 Button(onClick = { editing = false }) { Text("Bitti") }
             } else {
@@ -330,30 +343,31 @@ fun PageDrive(onOpenConnect: () -> Unit, fullscreen: Boolean = false, onFullscre
             }
         }
         if (shown.isEmpty()) Text("Sürüş ekranına değer eklemek için 'Düzenle' > 'Değer seç'e dokunun.", color = MaterialTheme.colorScheme.onSurfaceVariant)
-        // kutu sayısı azaldıkça yazı büyür (hız kutusu her zaman tam genişlik ve en büyük)
-        val n = shown.count { it.key != DRIVE_SPEED }
-        val size = when { n <= 2 -> 56.sp; n <= 4 -> 48.sp; n <= 6 -> 40.sp; else -> 34.sp }
-        LazyVerticalGrid(GridCells.Fixed(2), Modifier.fillMaxWidth().weight(1f),
-            verticalArrangement = Arrangement.spacedBy(10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            gridItems(shown, key = { it.key }, span = { GridItemSpan(if (it.key == DRIVE_SPEED) 2 else 1) }) { item ->
-                val hero = item.key == DRIVE_SPEED
-                val idx = shown.indexOf(item)
-                ValueCard(item, valueOf(item.key), su, tu, valueSize = if (hero) 120.sp else size,
-                    text = if (item.key == DRIVE_GEAR) live.gearLabel else null,   // 1..n, N (boşta/debriyaj), — (bilinmiyor)
-                    neutralOk = item.category == DRIVE_CATEGORY, stale = item.key in stale, centered = hero,
-                    footer = if (!editing) null else { {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            IconButton(onClick = { edit { moveTile(it, item.key, -1) } }, enabled = idx > 0) {
-                                Icon(Icons.Filled.KeyboardArrowUp, "${item.name}: öne al")
-                            }
-                            IconButton(onClick = { edit { moveTile(it, item.key, 1) } }, enabled = idx < shown.size - 1) {
-                                Icon(Icons.Filled.KeyboardArrowDown, "${item.name}: arkaya al")
-                            }
-                            IconButton(onClick = { edit { removeTile(it, item.key) } }) {
-                                Icon(Icons.Filled.Close, "${item.name}: kaldır", tint = ex.crit)
-                            }
+        // Kutular kullanıcı sırasıyla 6 birimlik satırlara dizilir (Büyük 6, Orta 3, Küçük 2); eksik satır esnetilir.
+        // Yazı boyu kutu boyuna göre (Büyük en büyük); Orta/Küçük, Büyük olmayan kutu sayısı azaldıkça büyür.
+        val sizes = shown.map { tileSize(it.key, tileSizes) }
+        val others = sizes.count { it != TileSize.L }
+        val rows = packTileRows(sizes.map { it.units })
+        val gap = 10.dp
+        BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
+            val full = maxWidth
+            LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(gap)) {
+                items(rows, key = { r -> r.joinToString("|") { shown[it].key } }) { r ->
+                    val fr = rowFractions(r.map { sizes[it].units })
+                    val avail = full - gap * (r.size - 1)
+                    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(gap)) {
+                        r.forEachIndexed { j, idx ->
+                            val item = shown[idx]
+                            DriveTileCard(item, valueOf(item.key), su, tu, sizes[idx], others, avail * fr[j],
+                                text = if (item.key == DRIVE_GEAR) live.gearLabel else null,   // 1..n, N (boşta/debriyaj), — (bilinmiyor)
+                                stale = item.key in stale, editing = editing, first = idx == 0, last = idx == shown.size - 1,
+                                onMove = { d -> edit { moveTile(it, item.key, d) } },
+                                onRemove = { edit { removeTile(it, item.key) } },
+                                onResize = { resize(item.key, sizes[idx].next()) },
+                                modifier = Modifier.weight(fr[j]).fillMaxHeight())
                         }
-                    } })
+                    }
+                }
             }
         }
         if (conn.mode != Mode.NONE) Text(
@@ -397,6 +411,55 @@ fun PageDrive(onOpenConnect: () -> Unit, fullscreen: Boolean = false, onFullscre
     }
     if (picking) ValuePickerDialog("Sürüş ekranında gösterilecek değerler", Engine.driveItems, tiles,
         { k -> edit { toggleTile(it, k) } }) { picking = false }
+}
+
+/**
+ * Sürüş ekranı kutusu: [width] genişliğinde; değer yazısı boyuna göre ([driveValueSize]) ve kutuya sığacak şekilde
+ * (karakter sayısı değerin olası en uzun hâline göre: değer değiştikçe yazı boyu zıplamaz). Düzenlemede altta
+ * ▲ ▼ ✕ ve boyut düğmesi (B/O/K, dokununca Büyük → Orta → Küçük); dar kutuda iki satır.
+ */
+@Composable
+private fun DriveTileCard(item: Item, v: Double?, su: SpeedUnit, tu: TempUnit, size: TileSize, others: Int, width: Dp,
+                          text: String?, stale: Boolean, editing: Boolean, first: Boolean, last: Boolean,
+                          onMove: (Int) -> Unit, onRemove: () -> Unit, onResize: () -> Unit, modifier: Modifier) {
+    val ex = LocalExtra.current
+    val (num, unit) = formatValue(item, v, su, tu)
+    val txt = text ?: num
+    val ref = maxOf(txt.length, formatValue(item, item.vmax, su, tu).first.length, formatValue(item, item.vmin, su, tu).first.length)
+    val inner = (width - 28.dp).value                                  // AppCard iç boşluğu 14 dp × 2
+    val target = driveValueSize(size, others)
+    val unitDp = if (unit.isEmpty()) 0f else 6f + unit.length * (if (target >= 80f) 24f else 16f) * 0.55f
+    val valueSize = fitWidth(target, inner - unitDp, ref.toFloat())
+    ValueCard(item, v, su, tu, modifier, valueSize = valueSize.sp, text = text, neutralOk = item.category == DRIVE_CATEGORY,
+        stale = stale, centered = size == TileSize.L,
+        footer = if (!editing) null else { {
+            val btn = when { inner >= 4 * 48f -> 48.dp; inner >= 4 * 40f -> 40.dp; else -> 36.dp }
+            val oneRow = inner >= 4 * btn.value
+            CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides btn) {
+                val up: @Composable () -> Unit = {
+                    IconButton(onClick = { onMove(-1) }, Modifier.size(btn), enabled = !first) { Icon(Icons.Filled.KeyboardArrowUp, "${item.name}: öne al") }
+                }
+                val down: @Composable () -> Unit = {
+                    IconButton(onClick = { onMove(1) }, Modifier.size(btn), enabled = !last) { Icon(Icons.Filled.KeyboardArrowDown, "${item.name}: arkaya al") }
+                }
+                val resize: @Composable () -> Unit = {
+                    IconButton(onClick = onResize, Modifier.size(btn).semantics { contentDescription = "${item.name}: boyut ${size.label}" }) {
+                        Box(Modifier.size(24.dp).border(1.5.dp, MaterialTheme.colorScheme.primary, CircleShape).clearAndSetSemantics { },
+                            contentAlignment = Alignment.Center) {
+                            Text(size.label.take(1), fontSize = 12.sp, lineHeight = 12.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                        }
+                    }
+                }
+                val remove: @Composable () -> Unit = {
+                    IconButton(onClick = onRemove, Modifier.size(btn)) { Icon(Icons.Filled.Close, "${item.name}: kaldır", tint = ex.crit) }
+                }
+                if (oneRow) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) { up(); down(); resize(); remove() }
+                else {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) { up(); down() }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) { resize(); remove() }
+                }
+            }
+        } })
 }
 
 // ---------------------------------------------------------------------------------------------- Geçmiş

@@ -1,58 +1,94 @@
 package com.ta2fga.rotiva
 
-import com.ta2fga.rotiva.core.FullscreenLayout
+import com.ta2fga.rotiva.core.DEFAULT_DRIVE_TILES
+import com.ta2fga.rotiva.core.FullscreenPlan
+import com.ta2fga.rotiva.core.TileSize
+import com.ta2fga.rotiva.core.defaultTileSize
 import com.ta2fga.rotiva.core.fitValueSize
 import com.ta2fga.rotiva.core.fmtElapsed
-import com.ta2fga.rotiva.core.fullscreenCornerIndex
-import com.ta2fga.rotiva.core.fullscreenLayout
+import com.ta2fga.rotiva.core.fullscreenPlan
+import com.ta2fga.rotiva.core.rowWeight
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DriveFullscreenTest {
-    @Test fun portraitDefaultTilesTwoColumnsHeroOnTop() {
-        // varsayılan: hız + 6 kutu
-        assertEquals(FullscreenLayout(heroSide = false, columns = 2, rows = 3), fullscreenLayout(6, hasHero = true, landscape = false))
+    private val L = TileSize.L
+    private val M = TileSize.M
+    private val S = TileSize.S
+    private val defaults = DEFAULT_DRIVE_TILES.map { defaultTileSize(it) }   // hız Büyük + 6 Orta
+
+    @Test fun portraitDefaultTilesHeroOnTopThenTwoColumns() {
+        // eski düzen: hız üstte tam genişlik (~2 satır), altında 2 sütun × 3 satır
+        val p = fullscreenPlan(defaults, landscape = false)
+        assertEquals(FullscreenPlan(emptyList(), listOf(listOf(0), listOf(1, 2), listOf(3, 4), listOf(5, 6)), 0), p)
+        assertEquals(listOf(2f, 1f, 1f, 1f), p.rows.map { r -> rowWeight(r.map { defaults[it] }) })
     }
 
     @Test fun landscapeDefaultTilesHeroOnSide() {
-        assertEquals(FullscreenLayout(heroSide = true, columns = 2, rows = 3), fullscreenLayout(6, hasHero = true, landscape = true))
+        // eski düzen: hız sol yarıda, diğerleri sağda 2 sütun × 3 satır; köşe düğmeleri hız kutusunda
+        assertEquals(FullscreenPlan(listOf(0), listOf(listOf(1, 2), listOf(3, 4), listOf(5, 6)), 0),
+            fullscreenPlan(defaults, landscape = true))
     }
 
-    @Test fun landscapeUsesMoreColumnsThanPortrait() {
-        for (n in 1..12) {
-            val p = fullscreenLayout(n, hasHero = false, landscape = false)
-            val l = fullscreenLayout(n, hasHero = false, landscape = true)
-            assertTrue("n=$n", l.columns >= p.columns)
-            assertTrue("n=$n", l.rows <= p.rows)
+    @Test fun landscapeWithoutLargeSpreadsWideAndBalanced() {
+        // eski yatay düzenle aynı sütun sayıları: 4 → tek satır, 6 → 3+3, 7 → 4+3, 10 → 4+4+2
+        fun shape(n: Int) = fullscreenPlan(List(n) { M }, landscape = true).rows.map { it.size }
+        assertEquals(listOf(4), shape(4))
+        assertEquals(listOf(3, 2), shape(5))
+        assertEquals(listOf(3, 3), shape(6))
+        assertEquals(listOf(4, 3), shape(7))
+        assertEquals(listOf(4, 4), shape(8))
+        assertEquals(listOf(4, 4, 2), shape(10))
+        // küçük kutular yatayda satırda 6'ya kadar
+        assertEquals(listOf(6), fullscreenPlan(List(6) { S }, landscape = true).rows.map { it.size })
+    }
+
+    @Test fun portraitRespectsOrderAndSizes() {
+        // Büyük her yerde olabilir; sıra korunur, Büyük satırı iki kat yükseklikte
+        val sz = listOf(M, M, L, S, S, S, M)
+        val p = fullscreenPlan(sz, landscape = false)
+        assertEquals(listOf(listOf(0, 1), listOf(2), listOf(3, 4, 5), listOf(6)), p.rows)
+        assertEquals(listOf(1f, 2f, 1f, 1f), p.rows.map { r -> rowWeight(r.map { sz[it] }) })
+        assertEquals(1, p.corner)                                       // ekranın sağ üstü: ilk satırın son kutusu
+        assertTrue(p.side.isEmpty())
+    }
+
+    @Test fun landscapeLargeOnLeftOthersRight() {
+        val sz = listOf(M, L, S, L, M, S)
+        val p = fullscreenPlan(sz, landscape = true)
+        assertEquals(listOf(1, 3), p.side)
+        assertEquals(listOf(listOf(0, 2), listOf(4, 5)), p.rows)
+        assertEquals(1, p.corner)                                       // ilk Büyük kutu (sol üst)
+        // yalnızca Büyük: yan yana
+        assertEquals(FullscreenPlan(emptyList(), listOf(listOf(0, 1)), 1), fullscreenPlan(listOf(L, L), landscape = true))
+        assertEquals(FullscreenPlan(emptyList(), listOf(listOf(0)), 0), fullscreenPlan(listOf(L), landscape = true))
+    }
+
+    @Test fun planCoversEveryTileOnceAndCornerIsValid() {
+        val all = listOf(L, M, S)
+        val rnd = java.util.Random(7)
+        repeat(500) {
+            val n = rnd.nextInt(16)
+            val sz = List(n) { all[rnd.nextInt(3)] }
+            for (land in listOf(true, false)) {
+                val p = fullscreenPlan(sz, land)
+                val used = p.side + p.rows.flatten()
+                assertEquals("$sz", (0 until n).toSet(), used.toSet())
+                assertEquals("$sz", n, used.size)
+                if (n == 0) assertNull(p.corner) else assertTrue(p.corner!! in used)
+                // yan sütun yalnızca yatayda ve yalnızca Büyüklerle; satırlar sırayı korur
+                assertTrue(p.side.all { sz[it] == L } && (p.side.isEmpty() || land))
+                assertEquals(p.rows.flatten().sorted(), p.rows.flatten())
+                val cap = if (land && p.side.isEmpty()) 12 else 6
+                p.rows.forEach { r -> assertTrue("$sz", r.sumOf { sz[it].units } <= cap) }
+            }
         }
     }
 
-    @Test fun rowsCoverAllTiles() {
-        for (n in 0..15) for (hero in listOf(true, false)) for (land in listOf(true, false)) {
-            val l = fullscreenLayout(n, hero, land)
-            assertTrue(l.columns >= 1)
-            assertTrue("n=$n", l.rows * l.columns >= n)
-            if (n > 0) assertTrue("n=$n gereksiz satır", (l.rows - 1) * l.columns < n) else assertEquals(0, l.rows)
-        }
-    }
-
-    @Test fun fewTilesSingleColumnPortrait() {
-        assertEquals(1, fullscreenLayout(2, hasHero = true, landscape = false).columns)
-        assertEquals(1, fullscreenLayout(3, hasHero = false, landscape = false).columns)
-    }
-
-    @Test fun heroOnlyNotSide() {
-        assertFalse(fullscreenLayout(0, hasHero = true, landscape = true).heroSide)
-        assertEquals(0, fullscreenLayout(0, hasHero = true, landscape = true).rows)
-        assertEquals(0, fullscreenLayout(-3, hasHero = false, landscape = false).rows)
-    }
-
-    @Test fun landscapeWithoutHeroSpreadsWide() {
-        assertEquals(4, fullscreenLayout(4, hasHero = false, landscape = true).columns)
-        assertEquals(3, fullscreenLayout(6, hasHero = false, landscape = true).columns)
-        assertEquals(4, fullscreenLayout(10, hasHero = false, landscape = true).columns)
+    @Test fun emptyPlan() {
+        assertEquals(FullscreenPlan(emptyList(), emptyList(), null), fullscreenPlan(emptyList(), landscape = true))
     }
 
     @Test fun fitValueSizeLimitedByHeightOrWidth() {
@@ -74,26 +110,5 @@ class DriveFullscreenTest {
         assertEquals("59:59", fmtElapsed(3599.0))
         assertEquals("1:00:00", fmtElapsed(3600.0))
         assertEquals("2:03:04", fmtElapsed(7384.0))
-    }
-
-    @Test fun cornerTileUnderExitButton() {
-        // dikey, hız var: hız kutusu üstte tam genişlik → köşede hız
-        assertEquals(-1, fullscreenCornerIndex(6, hasHero = true, landscape = false))
-        // yatay, hız solda: düğmeler hız kutusunun köşesinde (sağdaki küçük kutuların başlığı örtülmez)
-        assertEquals(-1, fullscreenCornerIndex(6, hasHero = true, landscape = true))
-        assertEquals(-1, fullscreenCornerIndex(13, hasHero = true, landscape = true))
-        // hız yok: ızgaranın ilk satırının son kutusu; ilk satır dolu değilse son kutu
-        assertEquals(0, fullscreenCornerIndex(3, hasHero = false, landscape = false))
-        assertEquals(3, fullscreenCornerIndex(4, hasHero = false, landscape = true))
-        assertEquals(0, fullscreenCornerIndex(1, hasHero = false, landscape = true))
-        // yalnızca hız / hiç kutu yok
-        assertEquals(-1, fullscreenCornerIndex(0, hasHero = true, landscape = true))
-        assertEquals(null, fullscreenCornerIndex(0, hasHero = false, landscape = false))
-        // her düzende köşe indeksi geçerli bir kutuya düşer
-        for (n in 1..20) for (hero in listOf(true, false)) for (land in listOf(true, false)) {
-            val i = fullscreenCornerIndex(n, hero, land)!!
-            assertTrue("n=$n", i in -1 until n)
-            assertEquals("n=$n", hero, i == -1)
-        }
     }
 }

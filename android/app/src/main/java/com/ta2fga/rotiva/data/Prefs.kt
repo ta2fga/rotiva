@@ -7,8 +7,11 @@ import kotlinx.coroutines.flow.StateFlow
 import com.ta2fga.rotiva.core.ConnectHint
 import com.ta2fga.rotiva.core.DEFAULT_GEAR_COUNT
 import com.ta2fga.rotiva.core.clampGearCount
+import com.ta2fga.rotiva.core.TileSize
+import com.ta2fga.rotiva.core.decodeTileSizes
 import com.ta2fga.rotiva.core.decodeTiles
 import com.ta2fga.rotiva.core.encodeTiles
+import com.ta2fga.rotiva.core.pruneTileSizes
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -41,10 +44,20 @@ class Prefs(ctx: Context) {
     fun setDashboard(v: List<String>) { _dashboard.value = v; sp.edit().putString("dashboard", v.joinToString(",")).apply() }
     fun togglePin(key: String) = setDashboard(if (key in _dashboard.value) _dashboard.value - key else _dashboard.value + key)
 
-    /** Sürüş ekranı kutucukları (sıralı). Kayıt yoksa varsayılan = eski sabit sürüş ekranı. */
+    /**
+     * Sürüş ekranı kutucukları (sıralı) ve boyları (yalnızca varsayılandan farklı olanlar). İkisi tek kayıtta saklanır
+     * ("drv_speed,drv_rpm:S"). Kayıt yoksa varsayılan = eski sabit sürüş ekranı.
+     */
     private val _driveTiles = MutableStateFlow(decodeTiles(sp.getString("drive_tiles", null)))
     val driveTiles: StateFlow<List<String>> = _driveTiles
-    fun setDriveTiles(v: List<String>) { _driveTiles.value = v; sp.edit().putString("drive_tiles", encodeTiles(v)).apply() }
+    private val _driveTileSizes = MutableStateFlow(decodeTileSizes(sp.getString("drive_tiles", null)))
+    val driveTileSizes: StateFlow<Map<String, TileSize>> = _driveTileSizes
+    /** Listeyi kaydeder; listeden çıkan kutunun boyu unutulur (yeniden eklenince varsayılan boyda gelir). */
+    fun setDriveTiles(v: List<String>, sizes: Map<String, TileSize> = _driveTileSizes.value) {
+        val s = pruneTileSizes(v, sizes)
+        _driveTiles.value = v; _driveTileSizes.value = s
+        sp.edit().putString("drive_tiles", encodeTiles(v, s)).apply()
+    }
 
     /** İleri vites sayısı (4..7). Değişince vites öğrenmesi sıfırlanır (bkz. Engine.setGearCount). */
     private val _gearCount = MutableStateFlow(clampGearCount(sp.getInt("gear_count", DEFAULT_GEAR_COUNT)))

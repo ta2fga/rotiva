@@ -7,7 +7,19 @@ import com.ta2fga.rotiva.core.DRIVE_SPEED
 import com.ta2fga.rotiva.core.Item
 import com.ta2fga.rotiva.core.Status
 import com.ta2fga.rotiva.core.buildCatalog
+import com.ta2fga.rotiva.core.GRID_UNITS
+import com.ta2fga.rotiva.core.TileSize
+import com.ta2fga.rotiva.core.decodeTileSizes
 import com.ta2fga.rotiva.core.decodeTiles
+import com.ta2fga.rotiva.core.defaultTileSize
+import com.ta2fga.rotiva.core.driveValueSize
+import com.ta2fga.rotiva.core.fitWidth
+import com.ta2fga.rotiva.core.packTileRows
+import com.ta2fga.rotiva.core.packTileRowsBalanced
+import com.ta2fga.rotiva.core.pruneTileSizes
+import com.ta2fga.rotiva.core.rowFractions
+import com.ta2fga.rotiva.core.setTileSize
+import com.ta2fga.rotiva.core.tileSize
 import com.ta2fga.rotiva.core.driveCatalog
 import com.ta2fga.rotiva.core.editTiles
 import com.ta2fga.rotiva.core.encodeTiles
@@ -109,5 +121,102 @@ class DriveTilesTest {
         assertEquals(Status.WARN, statusOf(by.getValue("trip_score"), 70.0))
         assertEquals(Status.CRIT, statusOf(by.getValue("trip_score"), 50.0))
         assertEquals(Status.OK, statusOf(by.getValue("trip_score"), 80.0))
+    }
+
+    // ------------------------------------------------------------------ kutu boyları
+    @Test fun defaultSizesReproduceOldLayout() {
+        // eski ekran: hız tam genişlik, diğerleri 2 sütun
+        assertEquals(TileSize.L, defaultTileSize(DRIVE_SPEED))
+        assertTrue(DEFAULT_DRIVE_TILES.drop(1).all { defaultTileSize(it) == TileSize.M })
+        val units = DEFAULT_DRIVE_TILES.map { tileSize(it, emptyMap()).units }
+        assertEquals(listOf(listOf(0), listOf(1, 2), listOf(3, 4), listOf(5, 6)), packTileRows(units))
+        // eski yazı boyları: hız 120, 6 diğer kutu → 40; 2 → 56; 4 → 48; 7+ → 34
+        assertEquals(120f, driveValueSize(TileSize.L, 6), 0f)
+        assertEquals(40f, driveValueSize(TileSize.M, 6), 0f)
+        assertEquals(56f, driveValueSize(TileSize.M, 2), 0f)
+        assertEquals(48f, driveValueSize(TileSize.M, 4), 0f)
+        assertEquals(34f, driveValueSize(TileSize.M, 9), 0f)
+        assertTrue(driveValueSize(TileSize.S, 6) < driveValueSize(TileSize.M, 6))
+    }
+
+    @Test fun oldEncodingDecodesToDefaultSizes() {
+        val raw = "drv_speed,drv_rpm,drv_gear"                       // eski sürümün kaydı
+        assertEquals(listOf("drv_speed", "drv_rpm", "drv_gear"), decodeTiles(raw, known))
+        assertEquals(emptyMap<String, TileSize>(), decodeTileSizes(raw, known))
+        assertEquals(emptyMap<String, TileSize>(), decodeTileSizes(null))
+        // boy seçilmemişse yeni kayıt eskisiyle birebir aynı
+        assertEquals(raw, encodeTiles(decodeTiles(raw, known), decodeTileSizes(raw, known)))
+        assertEquals(encodeTiles(DEFAULT_DRIVE_TILES), encodeTiles(DEFAULT_DRIVE_TILES, emptyMap()))
+    }
+
+    @Test fun sizesRoundTrip() {
+        val tiles = listOf("drv_rpm", "drv_speed", "coolant", "drv_gear")
+        val sizes = mapOf("drv_rpm" to TileSize.L, "drv_speed" to TileSize.S, "drv_gear" to TileSize.S)
+        val raw = encodeTiles(tiles, sizes)
+        assertEquals("drv_rpm:L,drv_speed:S,coolant,drv_gear:S", raw)
+        assertEquals(tiles, decodeTiles(raw, known))
+        assertEquals(sizes, decodeTileSizes(raw, known))
+        // varsayılana eşit boy yazılmaz
+        assertEquals("drv_speed,drv_rpm", encodeTiles(listOf("drv_speed", "drv_rpm"), mapOf("drv_speed" to TileSize.L, "drv_rpm" to TileSize.M)))
+    }
+
+    @Test fun decodeSizesIsRobust() {
+        val raw = " drv_rpm : s ,drv_gear:X,drv_alt:,eski:L,drv_rpm:L,drv_glat:M:L,drv_speed:l,,"
+        assertEquals(listOf("drv_rpm", "drv_gear", "drv_alt", "drv_glat", "drv_speed"), decodeTiles(raw, known))
+        // küçük harf kabul; bozuk/boş ek → varsayılan; tekrarda ilki; bilinmeyen anahtar atılır; varsayılana eşitler tutulmaz
+        assertEquals(mapOf("drv_rpm" to TileSize.S), decodeTileSizes(raw, known))
+        assertEquals(mapOf("drv_rpm" to TileSize.S, "eski" to TileSize.L), decodeTileSizes(raw))
+        assertNull(TileSize.ofCode("x")); assertEquals(TileSize.M, TileSize.ofCode(" m "))
+    }
+
+    @Test fun setAndPruneSizes() {
+        var s = setTileSize(emptyMap(), "drv_rpm", TileSize.S)
+        assertEquals(mapOf("drv_rpm" to TileSize.S), s)
+        s = setTileSize(s, "drv_speed", TileSize.M)
+        assertEquals(TileSize.M, tileSize("drv_speed", s))
+        s = setTileSize(s, "drv_rpm", TileSize.M)                    // varsayılana dönünce kayıttan düşer
+        assertEquals(mapOf("drv_speed" to TileSize.M), s)
+        // listeden çıkan kutunun boyu unutulur
+        assertEquals(emptyMap<String, TileSize>(), pruneTileSizes(listOf("drv_rpm"), s))
+        assertEquals(mapOf("drv_speed" to TileSize.M), pruneTileSizes(listOf("drv_speed"), s + ("drv_rpm" to TileSize.M)))
+        // döngü: Büyük → Orta → Küçük → Büyük
+        assertEquals(TileSize.M, TileSize.L.next()); assertEquals(TileSize.S, TileSize.M.next()); assertEquals(TileSize.L, TileSize.S.next())
+        assertEquals(listOf(6, 3, 2), TileSize.entries.map { it.units })
+        assertEquals(listOf("Büyük", "Orta", "Küçük"), TileSize.entries.map { it.label })
+    }
+
+    @Test fun greedyRowPacking() {
+        assertEquals(emptyList<List<Int>>(), packTileRows(emptyList()))
+        assertEquals(listOf(listOf(0, 1, 2), listOf(3)), packTileRows(listOf(2, 2, 2, 2)))       // 3 küçük bir satır
+        assertEquals(listOf(listOf(0, 1), listOf(2)), packTileRows(listOf(3, 2, 3)))            // O+K, sonraki O sığmaz
+        assertEquals(listOf(listOf(0), listOf(1), listOf(2, 3)), packTileRows(listOf(3, 6, 2, 2)))
+        assertEquals(listOf(listOf(0), listOf(1)), packTileRows(listOf(9, 0)))                  // taşan/sıfır birim sıkıştırılır
+        // her satır sığar, sıra korunur
+        val u = listOf(2, 3, 6, 2, 2, 2, 3, 3, 6, 2)
+        val rows = packTileRows(u)
+        assertEquals(u.indices.toList(), rows.flatten())
+        rows.forEach { r -> assertTrue(r.sumOf { u[it] } <= GRID_UNITS) }
+    }
+
+    @Test fun incompleteRowIsStretchedWithoutGaps() {
+        assertEquals(listOf(1f), rowFractions(listOf(3)))                  // tek orta kutu tam genişliğe
+        assertEquals(listOf(0.5f, 0.5f), rowFractions(listOf(2, 2)))
+        assertEquals(listOf(0.6f, 0.4f), rowFractions(listOf(3, 2)))       // oran korunur
+        assertEquals(listOf(0.5f, 0.5f), rowFractions(listOf(3, 3)))       // tam satır değişmez
+        listOf(listOf(2), listOf(2, 3), listOf(2, 2, 2), listOf(6)).forEach { assertEquals(1f, rowFractions(it).sum(), 1e-5f) }
+    }
+
+    @Test fun balancedPackingKeepsRowCount() {
+        assertEquals(listOf(listOf(0, 1), listOf(2, 3)), packTileRowsBalanced(listOf(2, 2, 2, 2), 6))
+        assertEquals(listOf(listOf(0, 1, 2), listOf(3, 4, 5)), packTileRowsBalanced(List(6) { 3 }, 12))
+        assertEquals(listOf(listOf(0), listOf(1, 2)), packTileRowsBalanced(listOf(6, 3, 3), 6))
+        assertEquals(emptyList<List<Int>>(), packTileRowsBalanced(emptyList(), 6))
+    }
+
+    @Test fun fitWidthShrinksLongText() {
+        assertEquals(40f, fitWidth(40f, 300f, 4f), 0f)
+        assertEquals(100f / (4 * 0.6f), fitWidth(120f, 100f, 4f), 1e-4f)
+        assertEquals(14f, fitWidth(40f, 10f, 4f), 0f)
+        assertEquals(14f, fitWidth(40f, -5f, 4f), 0f)
     }
 }

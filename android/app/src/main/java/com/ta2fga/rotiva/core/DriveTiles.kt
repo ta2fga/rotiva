@@ -7,7 +7,7 @@ package com.ta2fga.rotiva.core
  */
 const val DRIVE_CATEGORY = "Sürüş"
 
-/** Sürüş ekranının büyük hız kutusu (tam genişlik). */
+/** Hız kutusu (varsayılan boyu Büyük: tam genişlik). */
 const val DRIVE_SPEED = "drv_speed"
 /** Vites: sayı değil etiket (1..n, N, —). */
 const val DRIVE_GEAR = "drv_gear"
@@ -30,16 +30,75 @@ val DRIVE_ITEMS: List<Item> = listOf(
 val DEFAULT_DRIVE_TILES: List<String> =
     listOf(DRIVE_SPEED, "drv_rpm", DRIVE_GEAR, "drv_alt", "drv_grade", "drv_glong", "drv_glat")
 
-/** Seçimi saklama biçimine çevirir. */
-fun encodeTiles(tiles: List<String>): String = tiles.joinToString(",")
+/**
+ * Kutu boyu (6 birimlik ızgarada genişlik): Büyük = tam genişlik (hız kutusu gibi), Orta = yarım, Küçük = üçte bir.
+ * [code] kayıtta kullanılır ("drv_rpm:S"); [label] arayüzde.
+ */
+enum class TileSize(val units: Int, val code: Char, val label: String) {
+    L(6, 'L', "Büyük"), M(3, 'M', "Orta"), S(2, 'S', "Küçük");
+
+    /** Düzenlemedeki boyut düğmesi: Büyük → Orta → Küçük → Büyük. */
+    fun next(): TileSize = when (this) { L -> M; M -> S; S -> L }
+
+    companion object {
+        fun ofCode(c: String): TileSize? = entries.firstOrNull { it.code.toString().equals(c.trim(), ignoreCase = true) }
+    }
+}
+
+/** Izgara genişliği (birim): Büyük 6, Orta 3, Küçük 2. */
+const val GRID_UNITS = 6
+
+/** Varsayılan boy = önceki görünüm: hız Büyük (tam genişlik), diğerleri Orta (iki sütun). */
+fun defaultTileSize(key: String): TileSize = if (key == DRIVE_SPEED) TileSize.L else TileSize.M
+
+/** [key]'in boyu: kullanıcı seçtiyse o, yoksa varsayılan. */
+fun tileSize(key: String, sizes: Map<String, TileSize>): TileSize = sizes[key] ?: defaultTileSize(key)
+
+/** Boy seçimini günceller; varsayılana eşitse kayıttan düşer (kayıt metni gereksiz yere değişmesin). */
+fun setTileSize(sizes: Map<String, TileSize>, key: String, size: TileSize): Map<String, TileSize> =
+    if (size == defaultTileSize(key)) sizes - key else sizes + (key to size)
+
+/** Yalnızca [tiles] içindeki ve varsayılandan farklı boyları tutar (kaldırılan kutunun boyu unutulur). */
+fun pruneTileSizes(tiles: List<String>, sizes: Map<String, TileSize>): Map<String, TileSize> =
+    sizes.filter { (k, v) -> k in tiles && v != defaultTileSize(k) }
+
+/**
+ * Seçimi saklama biçimine çevirir: "drv_speed,drv_rpm:S". Boy yalnızca varsayılandan farklıysa yazılır; böylece boy
+ * seçmemiş kullanıcının kaydı eski biçimle birebir aynıdır.
+ */
+fun encodeTiles(tiles: List<String>, sizes: Map<String, TileSize> = emptyMap()): String =
+    tiles.joinToString(",") { k -> sizes[k]?.takeIf { it != defaultTileSize(k) }?.let { "$k:${it.code}" } ?: k }
+
+private fun splitEntry(e: String): Pair<String, String?> {
+    val i = e.indexOf(':')
+    return if (i < 0) e.trim() to null else e.substring(0, i).trim() to e.substring(i + 1).trim()
+}
 
 /**
  * Saklanan seçimi çözer. [raw] null ise (hiç kaydedilmemiş) varsayılan döner; boş metin = bilerek boşaltılmış liste.
  * Boşluklar/tekrarlar ayıklanır; [known] verilirse bilinmeyen (ör. eski sürümden kalan) anahtarlar atılır.
+ * Boy eki (":L/:M/:S") yok sayılır; bkz. [decodeTileSizes].
  */
 fun decodeTiles(raw: String?, known: Set<String>? = null, default: List<String> = DEFAULT_DRIVE_TILES): List<String> {
     if (raw == null) return default
-    return raw.split(",").map { it.trim() }.filter { it.isNotEmpty() && (known == null || it in known) }.distinct()
+    return raw.split(",").map { splitEntry(it).first }.filter { it.isNotEmpty() && (known == null || it in known) }.distinct()
+}
+
+/**
+ * Saklanan seçimdeki boyları çözer (yalnızca varsayılandan farklı olanlar). Eki olmayan (eski biçim) ya da bozuk ekli
+ * kutu varsayılan boyda kalır; aynı anahtar birden çok kez geçerse ilki geçerlidir (bkz. [decodeTiles]).
+ */
+fun decodeTileSizes(raw: String?, known: Set<String>? = null): Map<String, TileSize> {
+    if (raw == null) return emptyMap()
+    val out = LinkedHashMap<String, TileSize>()
+    val seen = HashSet<String>()
+    for (e in raw.split(",")) {
+        val (k, c) = splitEntry(e)
+        if (k.isEmpty() || (known != null && k !in known) || !seen.add(k)) continue
+        val sz = c?.let { TileSize.ofCode(it) } ?: continue
+        if (sz != defaultTileSize(k)) out[k] = sz
+    }
+    return out
 }
 
 /**
@@ -70,25 +129,83 @@ fun moveTile(tiles: List<String>, key: String, delta: Int): List<String> {
 fun driveCatalog(panom: List<Item>): List<Item> = (DRIVE_ITEMS + panom).distinctBy { it.key }
 
 /**
- * Tam ekran sürüş düzeni. [heroSide]: hız kutusu yatayda solda (yoksa dikeyde üstte, tam genişlik);
- * [columns]/[rows]: diğer kutuların ızgarası ([rows] = 0 → hız dışında kutu yok).
+ * Kutuları sırayla satırlara yerleştirir (açgözlü): sığdığı sürece aynı satıra, sığmazsa yeni satıra. [units] her
+ * kutunun genişliği (birim), [capacity] satır genişliği. Dönen satırlar kutu indeksleridir. Eksik satırdaki kutular
+ * genişliklerine oranla esnetilir ([rowFractions]), böylece boşluk kalmaz.
  */
-data class FullscreenLayout(val heroSide: Boolean, val columns: Int, val rows: Int)
+fun packTileRows(units: List<Int>, capacity: Int = GRID_UNITS): List<List<Int>> {
+    val rows = mutableListOf<MutableList<Int>>()
+    var used = 0
+    units.forEachIndexed { i, u0 ->
+        val u = u0.coerceIn(1, capacity)
+        if (rows.isEmpty() || used + u > capacity) { rows += mutableListOf(i); used = u } else { rows.last() += i; used += u }
+    }
+    return rows
+}
 
 /**
- * Tam ekranda hız dışındaki [others] kutunun kaç sütuna dizileceği. Yatayda boş alan genişlikte olduğundan daha çok
- * sütun kullanılır; hız kutusu varsa yatayda sol yarıyı kaplar ve kalan kutular sağ tarafta dizilir.
+ * [packTileRows] ile aynı satır sayısını veren en dar satır genişliğiyle dizer: kutular satırlara dengeli dağılır
+ * (ör. yatayda 6 orta kutu 4+2 değil 3+3). Tam ekranda kullanılır; sıra korunur.
  */
-fun fullscreenLayout(others: Int, hasHero: Boolean, landscape: Boolean): FullscreenLayout {
-    val n = others.coerceAtLeast(0)
-    val cols = when {
-        n == 0 -> 1
-        !landscape -> when { n <= 3 -> 1; n <= 8 -> 2; else -> 3 }
-        hasHero -> when { n <= 2 -> 1; n <= 6 -> 2; else -> 3 }
-        else -> when { n <= 4 -> n; n <= 8 -> (n + 1) / 2; else -> 4 }
+fun packTileRowsBalanced(units: List<Int>, capacity: Int): List<List<Int>> {
+    if (units.isEmpty()) return emptyList()
+    val target = packTileRows(units, capacity).size
+    val lo = units.maxOf { it.coerceIn(1, capacity) }
+    for (c in lo until capacity) packTileRows(units, c).let { if (it.size == target) return it }
+    return packTileRows(units, capacity)
+}
+
+/** Satırdaki kutuların genişlik payı (toplam 1): birimlerine oranla, eksik satır esnetilerek doldurulur. */
+fun rowFractions(units: List<Int>): List<Float> {
+    val sum = units.sumOf { it.coerceAtLeast(1) }.toFloat()
+    return units.map { it.coerceAtLeast(1) / sum }
+}
+
+/** Tam ekranda satırın yükseklik ağırlığı: Büyük kutu içeren satır 2, diğerleri 1. */
+fun rowWeight(sizes: List<TileSize>): Float = if (TileSize.L in sizes) 2f else 1f
+
+/**
+ * Tam ekran düzeni (indeksler kutu listesine göre). [side]: yatayda sol yarıda alt alta dizilen Büyük kutular (yoksa
+ * boş); [rows]: kalan alanı dolduran satırlar; [corner]: köşe düğmelerinin (kayıt göstergesi + çıkış) sağ üst
+ * köşesine bindiği kutu (null → kutu yok). Köşedeki kutunun başlığı düğmelere yer bırakır.
+ */
+data class FullscreenPlan(val side: List<Int>, val rows: List<List<Int>>, val corner: Int?)
+
+/**
+ * Boylara göre tam ekran düzeni.
+ * - Dikey: tüm kutular kullanıcı sırasıyla 6 birimlik satırlara (Büyük tam genişlik); satır yükseklikleri [rowWeight].
+ * - Yatay, Büyük ve diğer kutular birlikte: Büyükler sol yarıda alt alta (eski hız düzeni), diğerleri sağ yarıda
+ *   6 birimlik satırlarda.
+ * - Yatay, yalnızca Büyük ya da hiç Büyük yok: ekran geniş olduğundan 12 birimlik satırlar (yan yana daha çok kutu).
+ * Satırlar dengelenir ([packTileRowsBalanced]). Köşe: yatayda soldaki ilk Büyük kutu, yoksa ilk satırın son kutusu
+ * (ekranın sağ üst köşesi; ilk satır Büyük ise o kutu).
+ */
+fun fullscreenPlan(sizes: List<TileSize>, landscape: Boolean): FullscreenPlan {
+    if (sizes.isEmpty()) return FullscreenPlan(emptyList(), emptyList(), null)
+    val bigs = sizes.indices.filter { sizes[it] == TileSize.L }
+    val rest = sizes.indices.filter { sizes[it] != TileSize.L }
+    if (landscape && bigs.isNotEmpty() && rest.isNotEmpty()) {
+        val rows = packTileRowsBalanced(rest.map { sizes[it].units }, GRID_UNITS).map { r -> r.map { rest[it] } }
+        return FullscreenPlan(bigs, rows, bigs.first())
     }
-    val rows = if (n == 0) 0 else (n + cols - 1) / cols
-    return FullscreenLayout(heroSide = landscape && hasHero && n > 0, columns = cols, rows = rows)
+    val rows = packTileRowsBalanced(sizes.map { it.units }, if (landscape) 2 * GRID_UNITS else GRID_UNITS)
+    return FullscreenPlan(emptyList(), rows, rows.first().last())
+}
+
+/**
+ * Normal sürüş ekranında değer yazısının hedef boyu (sp): Büyük 120; Orta, Büyük olmayan kutu sayısı ([others])
+ * azaldıkça büyür (eski ekranla aynı: ≤2 → 56, ≤4 → 48, ≤6 → 40, fazlası 34); Küçük, Ortanın ~%75'i.
+ * Arayüz ayrıca kutu genişliğine sığdırır ([fitWidth]).
+ */
+fun driveValueSize(size: TileSize, others: Int): Float {
+    val m = when { others <= 2 -> 56f; others <= 4 -> 48f; others <= 6 -> 40f; else -> 34f }
+    return when (size) { TileSize.L -> 120f; TileSize.M -> m; TileSize.S -> kotlin.math.round(m * 0.75f) }
+}
+
+/** [target] yazı boyunu (dp), [chars] karakterlik metnin [widthDp] genişliğe sığacağı boya indirir (rakam ≈ 0,6 × boy). */
+fun fitWidth(target: Float, widthDp: Float, chars: Float, min: Float = 14f): Float {
+    if (widthDp <= 0f) return min
+    return minOf(target, widthDp / (chars.coerceAtLeast(1f) * 0.6f)).coerceAtLeast(min)
 }
 
 /**
@@ -107,17 +224,4 @@ fun fmtElapsed(seconds: Double): String {
     val t = seconds.toLong().coerceAtLeast(0)
     val h = t / 3600; val m = (t % 3600) / 60; val s = t % 60
     return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
-}
-
-/**
- * Tam ekranda köşe düğmelerinin (kayıt göstergesi + çıkış) üstüne bindiği kutu: -1 → hız kutusu, 0.. → hız dışındaki
- * kutulardan o sıradaki, null → kutu yok. Hız kutusu varsa düğmeler hep onun sağ üst köşesindedir (dikeyde üstte tam
- * genişlik, yatayda sol yarı): büyük kutuda yer boldur, küçük kutuların başlığı örtülmez. Yoksa ızgaranın ilk
- * satırının son kutusu. Bu kutunun başlığı düğmelere yer bırakır.
- */
-fun fullscreenCornerIndex(others: Int, hasHero: Boolean, landscape: Boolean): Int? {
-    val n = others.coerceAtLeast(0)
-    if (hasHero) return -1
-    if (n == 0) return null
-    return minOf(fullscreenLayout(n, false, landscape).columns, n) - 1
 }

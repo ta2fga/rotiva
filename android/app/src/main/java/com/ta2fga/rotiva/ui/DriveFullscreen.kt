@@ -59,13 +59,14 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.ta2fga.rotiva.core.DRIVE_CATEGORY
 import com.ta2fga.rotiva.core.DRIVE_GEAR
-import com.ta2fga.rotiva.core.DRIVE_SPEED
 import com.ta2fga.rotiva.core.Item
 import com.ta2fga.rotiva.core.Status
+import com.ta2fga.rotiva.core.TileSize
+import com.ta2fga.rotiva.core.fullscreenPlan
+import com.ta2fga.rotiva.core.rowFractions
+import com.ta2fga.rotiva.core.rowWeight
 import com.ta2fga.rotiva.core.fitValueSize
 import com.ta2fga.rotiva.core.fmtElapsed
-import com.ta2fga.rotiva.core.fullscreenCornerIndex
-import com.ta2fga.rotiva.core.fullscreenLayout
 import com.ta2fga.rotiva.core.statusOf
 import com.ta2fga.rotiva.data.SpeedUnit
 import com.ta2fga.rotiva.data.TempUnit
@@ -121,10 +122,8 @@ fun ImmersiveMode() {
  * yarı saydam çıkış düğmesi. Düzenleme, sensör satırı, sürüş kartı ve başlat/bitir düğmeleri gösterilmez.
  */
 @Composable
-fun DriveFullscreen(shown: List<Item>, valueOf: (String) -> Double?, gearLabel: String, stale: Set<String>,
+fun DriveFullscreen(shown: List<Item>, sizes: List<TileSize>, valueOf: (String) -> Double?, gearLabel: String, stale: Set<String>,
                     su: SpeedUnit, tu: TempUnit, trip: TripUi, onExit: () -> Unit) {
-    val hero = shown.firstOrNull { it.key == DRIVE_SPEED }
-    val others = shown.filter { it.key != DRIVE_SPEED }
     val gap = 8.dp
     val density = LocalDensity.current
     var corner by remember { mutableStateOf(DpSize.Zero) }       // köşe düğmelerinin boyu (ölçülür)
@@ -155,21 +154,26 @@ fun DriveFullscreen(shown: List<Item>, valueOf: (String) -> Double?, gearLabel: 
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         BoxWithConstraints(Modifier.fillMaxSize().padding(gap)) {
             val landscape = maxWidth > maxHeight
-            val lay = fullscreenLayout(others.size, hero != null, landscape)
-            // köşe düğmelerinin altında kalan kutu: başlığı düğmelere yer bırakır
-            val cornerKey = when (val i = fullscreenCornerIndex(others.size, hero != null, landscape)) {
-                null -> null; -1 -> hero?.key; else -> others.getOrNull(i)?.key
+            // Boylara göre düzen (bkz. fullscreenPlan): dikeyde sırayla satırlar (Büyük tam genişlik, iki kat yükseklik);
+            // yatayda Büyükler sol yarıda, diğerleri sağda. Köşe düğmeleri köşedeki kutunun sağ üstünde; başlığı yer bırakır.
+            val plan = fullscreenPlan(sizes, landscape)
+            @Composable
+            fun tile(i: Int, modifier: Modifier) {
+                val item = shown[i]
+                if (i == plan.corner) Box(modifier) {
+                    FullscreenTile(item, valueOf(item.key), su, tu, text = if (item.key == DRIVE_GEAR) gearLabel else null,
+                        stale = item.key in stale, modifier = Modifier.fillMaxSize(), reserveTopEnd = corner)
+                    cornerControls(Modifier.align(Alignment.TopEnd))
+                } else FullscreenTile(item, valueOf(item.key), su, tu, text = if (item.key == DRIVE_GEAR) gearLabel else null,
+                    stale = item.key in stale, modifier = modifier)
             }
             @Composable
-            fun tile(item: Item, modifier: Modifier) = FullscreenTile(item, valueOf(item.key), su, tu,
-                text = if (item.key == DRIVE_GEAR) gearLabel else null, stale = item.key in stale, modifier = modifier,
-                reserveTopEnd = if (item.key == cornerKey) corner else DpSize.Zero)
-            @Composable
-            fun grid(modifier: Modifier) {
+            fun rows(modifier: Modifier) {
                 Column(modifier, verticalArrangement = Arrangement.spacedBy(gap)) {
-                    others.chunked(lay.columns).forEach { row ->
-                        Row(Modifier.fillMaxWidth().weight(1f), horizontalArrangement = Arrangement.spacedBy(gap)) {
-                            row.forEach { tile(it, Modifier.weight(1f).fillMaxHeight()) }
+                    plan.rows.forEach { row ->
+                        Row(Modifier.fillMaxWidth().weight(rowWeight(row.map { sizes[it] })), horizontalArrangement = Arrangement.spacedBy(gap)) {
+                            val fr = rowFractions(row.map { sizes[it].units })
+                            row.forEachIndexed { j, i -> tile(i, Modifier.weight(fr[j]).fillMaxHeight()) }
                         }
                     }
                 }
@@ -178,23 +182,15 @@ fun DriveFullscreen(shown: List<Item>, valueOf: (String) -> Double?, gearLabel: 
                 shown.isEmpty() -> Text("Gösterilecek değer yok. Tam ekrandan çıkıp 'Düzenle' ile değer ekleyin.",
                     color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center,
                     modifier = Modifier.align(Alignment.Center).padding(horizontal = 24.dp))
-                hero == null -> grid(Modifier.fillMaxSize())
-                others.isEmpty() -> tile(hero, Modifier.fillMaxSize())
-                lay.heroSide -> Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(gap)) {
-                    // yatay: köşe düğmeleri büyük hız kutusunun köşesinde (sağdaki küçük kutuların başlığını örtmesin)
-                    Box(Modifier.weight(1f).fillMaxHeight()) {
-                        tile(hero, Modifier.fillMaxSize())
-                        cornerControls(Modifier.align(Alignment.TopEnd))
+                plan.side.isEmpty() -> rows(Modifier.fillMaxSize())
+                else -> Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(gap)) {
+                    // yatay: Büyük kutular sol yarıda alt alta (köşe düğmeleri ilkinin köşesinde), diğerleri sağ yarıda
+                    Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(gap)) {
+                        plan.side.forEach { tile(it, Modifier.fillMaxWidth().weight(1f)) }
                     }
-                    grid(Modifier.weight(1f).fillMaxHeight())
-                }
-                else -> Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(gap)) {
-                    // hız kutusu: yaklaşık iki satır yüksekliğinde (en çok ızgaranın tamamı kadar)
-                    tile(hero, Modifier.fillMaxWidth().weight(minOf(2f, lay.rows.toFloat()).coerceAtLeast(1f)))
-                    grid(Modifier.fillMaxWidth().weight(lay.rows.toFloat()))
+                    rows(Modifier.weight(1f).fillMaxHeight())
                 }
             }
-            if (!lay.heroSide) cornerControls(Modifier.align(Alignment.TopEnd))
         }
     }
 }
