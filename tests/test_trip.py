@@ -329,14 +329,17 @@ IDLE = 830.0
 class Car:
     """10 ms adımlı basit araç: tl=[(t, devir, hız)], ev=evre başlangıçları. Evreler: ('stop', s), ('acc', vites, v, a)
     (1. viteste kalkışta kavrama kaydırır), ('cruise', s), ('egdec', v, a) viteste motor freni, ('shift', yeni, debriyaj_s)
-    (debriyaj basılıyken devir rölantiye söner), ('neutral', v, a) debriyaj + boşta kayma (devir rölantiye söner)."""
+    (debriyaj basılıyken devir rölantiye söner), ('neutral', v, a) debriyaj + boşta kayma (devir rölantiye söner).
+    marks: tüm evre başlangıçları sırayla [(tür, t)]; idle: rölanti devri (soğuk motor için yüksek)."""
 
-    def __init__(self, ratios, phases, tau=0.25):
-        self.tl, self.ev = [], {}
+    def __init__(self, ratios, phases, tau=0.25, idle=IDLE):
+        self.tl, self.ev, self.marks = [], {}, []
+        IDLE = idle
         v, rpm, g, t, dt = 0.0, IDLE, 0, 0.0, 0.01
         for ph in phases:
             k = ph[0]
             self.ev[k] = t                                      # evrenin (son) başlangıcı
+            self.marks.append((k, t))
             n = 0
             while True:
                 if k == "stop":
@@ -553,6 +556,73 @@ class NeutralTest(unittest.TestCase):
         g.update(T0, 0.0, 14.0)
         self.assertIsNone(g.update(T0 + 0.6, 900.0, 12.0))
         self.assertEqual(g.update(T0 + 1.2, 905.0, 12.0), 2)
+
+    def test_slow_third_near_idle_is_kept_not_neutral(self):
+        """2 -> 3 geçişi rölanti bandına (rölanti + ~130) iniyor, sonra 3. viteste sabit ve yavaşça rölanti + 70'e inerek
+        gidiş: geçişteki kısa N'den sonra 3. vites ~1 sn içinde gösterilir ve hep korunur (belirsizlikte vites tutulur)."""
+        for ratios in (X125, BE4):
+            v3 = ratios[2] * (IDLE + 130) / 1000
+            for seed in (1, 2, 3):
+                ph = upto(ratios, 1, ratios[0] * 2.0) + [("shift", 2, 0.4), ("acc", 2, v3 + 0.6, 1.0), ("shift", 3, 0.4),
+                                                         ("cruise", 2.0), ("egdec", ratios[2] * (IDLE + 70) / 1000, 0.15),
+                                                         ("cruise", 8.0)]
+                c = Car(ratios, ph)
+                g = learned(ratios)
+                pub = poll(c, g, seed)
+                t3 = c.ev["shift"] + 0.6                      # debriyaj bırakıldı (0,4 + 0,2 sn)
+                seg = [s for t, s, _, _ in pub if t >= t3 + 1.2]
+                self.assertTrue(seg and all(s == 3 for s in seg), (seed, sorted(set(seg), key=str)))
+                self.assertIn((2, 3), [(s.from_gear, s.to_gear) for s in g.shifts])
+
+    def test_eco_upshifts_reacquire_new_gear_quickly(self):
+        """Ekonomik sürüş (1600 d/dk'da vites büyütme): her geçişte yeni vites debriyaj bırakıldıktan sonra hızla
+        gösterilir (<= 1,4 sn; okuma aralığı ~0,2-0,4 sn), tüm geçişler kaydedilir, sonra N yok."""
+        for ratios in (X125, BE4):
+            for seed in (1, 2, 3):
+                ph = [("stop", 4.0)]
+                for gg in (1, 2, 3):
+                    ph += [("acc", gg, ratios[gg - 1] * 1.6, 1.0), ("shift", gg + 1, 0.35)]
+                ph += [("acc", 4, ratios[3] * 1.5, 0.6), ("cruise", 3.0)]
+                c = Car(ratios, ph)
+                g = learned(ratios)
+                pub = poll(c, g, seed)
+                self.assertEqual([(s.from_gear, s.to_gear) for s in g.shifts], [(1, 2), (2, 3), (3, 4)], seed)
+                ends = [t + 0.55 for k, t in c.marks if k == "shift"]
+                for gg, te in zip((2, 3, 4), ends):
+                    shown = next(t for t, s, _, _ in pub if t >= te and s == gg)
+                    self.assertLessEqual(shown - te, 1.4, (seed, gg))
+                    nxt = [t for k, t in c.marks if k == "shift" and t > te] + [c.T]
+                    self.assertNotIn(NEUTRAL, [s for t, s, _, _ in pub if shown <= t < nxt[0]], (seed, gg))
+
+    def test_cold_idle_above_1000_is_learned_and_coast_is_neutral(self):
+        """Soğuk motor rölantisi 1060 d/dk (eski üst sınır 1000'in üstünde): öğrenilir; viteste vites, boşa alıp kırmızıya
+        kayarken hemen N, sahte vites/geçiş yok."""
+        for ratios in (X125, BE4):
+            for gear, v0 in ((3, 45), (4, 60)):
+                for seed in (1, 2, 3):
+                    c = Car(ratios, upto(ratios, gear, v0) + [("cruise", 4.0), ("neutral", 0.0, 1.0), ("stop", 2.0)], idle=1060.0)
+                    g = learned(ratios)
+                    pub = poll(c, g, seed)
+                    self.assertAlmostEqual(g.idle_rpm, 1060, delta=15)
+                    td, ts = c.ev["neutral"], c.ev["stopped"]
+                    msg = (gear, v0, seed)
+                    self.assertTrue(all(s == gear for t, s, _, _ in pub if td - 1.0 <= t < td), msg)
+                    tn = next(t for t, s, _, _ in pub if t >= td and s == NEUTRAL)
+                    self.assertLessEqual(tn - td, 0.6, msg)
+                    self.assertEqual({s for t, s, _, _ in pub if tn <= t <= ts + 1.0}, {NEUTRAL}, msg)
+                    self.assertEqual([s for s in g.shifts if s.t >= td], [], msg)
+
+    def test_short_first_gear_launch_is_shown(self):
+        """Kısa 1. vites kalkışı (kavrama ~1150 d/dk'da, ~1 sn sonra 1600'de 2.'ye): 1. vites gösterilir ve 1 -> 2 geçişi
+        kaydedilir."""
+        for ratios in (X125, BE4):
+            for seed in (1, 2, 3, 4, 5):
+                c = Car(ratios, [("stop", 4.0), ("acc", 1, ratios[0] * 1.6, 1.2), ("shift", 2, 0.3),
+                                 ("acc", 2, ratios[1] * 1.6, 1.0), ("cruise", 2.0)])
+                g = learned(ratios)
+                pub = poll(c, g, seed)
+                self.assertIn(1, [s for _, s, _, _ in pub], seed)
+                self.assertEqual([(s.from_gear, s.to_gear) for s in g.shifts], [(1, 2)], seed)
 
 
 class ScoringTest(unittest.TestCase):

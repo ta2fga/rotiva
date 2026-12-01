@@ -36,9 +36,17 @@ import kotlin.math.sqrt
  *    ([pushRpm], son iki hız örneğinden hız kestirimiyle) hizalı çifti beklemeden yakalanır; düşüş sırasında oran
  *    3 -> 4 -> 5 merkezlerinden geçtiği için bu adımda vites adayı da oluşmaz;
  *  - rölanti bandında (öğrenilen rölanti + idleBand) hareket: oran hiçbir vitese uymuyor, ya da yüksek bir vitese
- *    (idleGearMax üstü) uyuyor ama araç zaten o viteste değil ve devir hızla birlikte yükselmiyor (rölantide 4./5. viteste gitmek akla yatkın değil;
- *    boşta kayarken hız düştükçe oran 5 -> 4 -> 3 merkezlerinden geçer), ya da pencerede hız değişirken devir sabit.
- * Rölanti devri, dururken ölçülen devirlerin medyanıyla izlenir (kayda yazılmaz; varsayılan idleRpm).
+ *    (idleGearMax üstü) uyuyor ama araç zaten o viteste değil ve devir hızı izlemiyor (rölantide 4./5. viteste gitmek akla
+ *    yatkın değil; boşta kayarken hız düştükçe oran 5 -> 4 -> 3 merkezlerinden geçer), ya da pencerede hız değişirken devir
+ *    sabit, ya da boştayken hız düşmeye devam ediyor.
+ * Belirsizlikte (rölantide hız ve devir sabit) mevcut durum korunur: viteste giderken "N" ancak yukarıdaki olumlu kanıtla
+ * verilir; boştan rölanti bandında yüksek vitese dönüş de olumlu kanıt ister: devir hızı izliyor (birlikte artıyor; ya da
+ * devir rölantinin belirgin üstünde sabit/sönmüyor; ya da bantta başlayan aday >= 1 sn oranı kararlı, devir hızla birlikte
+ * değişti). Kanıt beklenirken aday birikmeye devam eder (kanıt gelince yeniden başlamaz). Boştan dönüşte devir ve hız aday
+ * boyunca birlikte arttıysa süre (holdS) beklenmez; adayın ilk örneği debriyaj kayarken alındıysa (rölanti bandı dışında)
+ * aday sıfırdan değil önceki örnekten yeniden başlar.
+ * Rölanti devri, dururken ölçülen devirlerin medyanıyla izlenir (kayda yazılmaz; varsayılan idleRpm; soğuk motor için
+ * 1200'e kadar).
  *
  * Vites sayısı (4..7, kullanıcı ayarı "Vites sayısı") [GearEstimator.n] ile verilir; şekil [defaultRatios]
  * dizisinden gelir. Kayıtlı modelin vites sayısı ayardan farklıysa öğrenme atılır ve sıfırdan başlar.
@@ -85,7 +93,7 @@ data class GearCfg(
     val minRpm: Double = 450.0,        // altı: motor çalışmıyor -> bilinmiyor
     val idleRpm: Double = 830.0,       // varsayılan rölanti (dizel); dururken ölçülenlerin medyanıyla güncellenir
     val idleBand: Double = 150.0,      // rölanti bandı: devir <= rölanti + bu
-    val idleLo: Double = 600.0, val idleHi: Double = 1000.0,   // öğrenilen rölanti sınırları
+    val idleLo: Double = 600.0, val idleHi: Double = 1200.0,   // öğrenilen rölanti sınırları
     val idleN: Int = 31, val idleMinN: Int = 5,                // rölanti medyanı: son bu kadar duruş örneği, en az bu kadarla
     val idleGearMax: Int = 2,          // rölantide bu vitese kadar ağır akış olağan (1./2.); üstü ancak zaten o vitesteyken
     val stopSpeed: Double = 3.0,       // altı: duruyor -> boşta
@@ -107,6 +115,10 @@ data class GearCfg(
     val coastDv: Double = 2.0, val coastRel: Double = 0.06,    // pencerede hız en az bu kadar (km/s), oran (log) en az bu kadar değişmeli
     val trackDv: Double = 1.0, val trackRpm: Double = 40.0, val trackTol: Double = 0.03,   // rölantide vites: pencerede hız ve devir birlikte bu kadar artmalı
     val trackMargin: Double = 60.0,    // ... ve devir rölantinin en az bu kadar üstünde (boşta rölanti gürültüsü vites sanılmasın)
+    // ya da aday bu kadar süredir oranı kararlı, devir hızla birlikte (düşerek de) değişti ve rölantinin bu kadar üstünde
+    val trackSpanS: Double = 1.0, val spanMargin: Double = 60.0,
+    // ya da hız/devir sabitken devir rölanti + bu kadar üstünde ve en çok bu kadar düşmüş
+    val steadyMargin: Double = 100.0, val steadyDrop: Double = 30.0,
     // öğrenme
     val windowS: Double = 1.5, val minLearnRpm: Double = 1100.0, val minLearnSpeed: Double = 8.0,
     val maxDSpeed: Double = 8.0, val maxDRpm: Double = 1000.0, val maxSpread: Double = 0.03,
@@ -243,7 +255,11 @@ class GearEstimator(
     private var candN = 0
     private var candT0 = 0.0
     private var candR = 0.0                          // adayın ilk örneğindeki log oran
+    private var candRpm0 = 0.0                       // ... devir ve hız
+    private var candV0 = 0.0
+    private var candLast = doubleArrayOf(0.0, 0.0, 0.0, 0.0)   // adayın son örneği (t, log oran, devir, hız)
     private var track: Int? = null                   // rölanti bandında devri hızla birlikte artan (izleyen) aday vites
+    private var idleCand: Int? = null                // rölanti bandında kanıtsız (boşta yayınlanan) ama birikmeye devam eden aday
     private val recent = ArrayDeque<Triple<Double, Double, Double>>()   // son hizalı çiftler (boşta kayma penceresi)
     private val speeds = ArrayDeque<Pair<Double, Double>>()             // son iki ham hız örneği ([pushSpeed])
     private var lastRpm: Pair<Double, Double>? = null                   // son ham devir örneği ([pushRpm])
@@ -373,16 +389,10 @@ class GearEstimator(
             prev.second >= cfg.minRpm && jump(t - prev.first, prev.second, rpm, prev.third, speed)) return true
         if (!atIdle(rpm)) return false
         // rölantide yüksek vites: ancak araç zaten o viteste ise (devir hızla birlikte rölantiye indiyse) ya da devir
-        // hızla birlikte yükseliyorsa (alçak devirde vites büyütüp hızlanma; boşta rölantide devir hızı izlemez)
+        // hızı izliyorsa (alçak devirde vites büyütüp hızlanma; boşta rölantide devir hızı izlemez)
         if (raw != null && raw > cfg.idleGearMax && raw != state) {
-            if (rpm >= idleRpm + cfg.trackMargin) {
-                if ((raw == tr && raw == cand && abs(ln(speed / (rpm / 1000.0)) - candR) <= cfg.candTol + 1.0 / speed) ||
-                    recent.any { p ->
-                        t - p.first >= cfg.coastMinS && t - p.first <= cfg.coastWinS && p.second >= cfg.minRpm && p.third > 0 &&
-                            speed - p.third >= cfg.trackDv && rpm - p.second >= cfg.trackRpm &&
-                            abs(ln(speed / p.third) - ln(rpm / p.second)) <= cfg.trackTol + 1.0 / speed
-                    }) { track = raw; return false }     // izlemesi görülmüş aday: oran kararlı kaldıkça sürer
-            }
+            if (idleTrack(t, rpm, speed, raw, tr)) { track = raw; return false }   // izlemesi görülmüş aday: oran kararlı kaldıkça sürer
+            idleCand = raw                           // kanıt yok: boşta, ama aday (oranı kararlıysa) birikmeye devam eder
             return true
         }
         val old = recent.firstOrNull { t - it.first <= cfg.coastWinS }
@@ -391,9 +401,41 @@ class GearEstimator(
         // rölantide pencere boyunca hız değişiyor ama devir izlemiyor: boşta kayma (oran değişimi; uçlardaki tam sayı
         // hız yuvarlaması için + 1/hız pay). Örnek hâlâ mevcut vitese uyuyorsa (viteste rölantiye inildi) uygulanmaz.
         if (raw != state && abs(speed - old.third) >= cfg.coastDv &&
-            abs(ln(speed / old.third) - ln(rpm / old.second)) >= cfg.coastRel + 1.0 / speed) return true
+            abs(ln(speed / old.third) - ln(rpm / old.second)) >= cfg.coastRel + 1.0 / speed) {
+            if (state == NEUTRAL) idleCand = raw     // zaten boşta: pencere eski (debriyaj) örnekleri içerebilir, aday sürer
+            return true
+        }
         // boştayken rölantide hız düşmeye devam ediyor: vitese geçilmedi (viteste rölantide hız düşemez)
         return state == NEUTRAL && speed < old.third
+    }
+
+    /**
+     * Rölanti bandında [raw] vitesinin takılı olduğuna kanıt: devir hızı izliyor (boşta devir rölantide sabit kalır ya da
+     * rölantiye söner, hızı izlemez).
+     */
+    private fun idleTrack(t: Double, rpm: Double, speed: Double, raw: Int, tr: Int?): Boolean {
+        val idle = idleRpm
+        val lr = ln(speed / (rpm / 1000.0))
+        // aday rölanti bandında başladı, uzun süredir oranı kararlı ve devir hızla aynı yönde, orantılı değişti (birlikte
+        // artıyor ya da düşüyor). Bandın üstünde başlayan aday sayılmaz: boşta devir sönerken frenle oran kararlı görünebilir.
+        if (raw == cand && t - candT0 >= cfg.trackSpanS && rpm >= idle + cfg.spanMargin && atIdle(candRpm0) &&
+            abs(speed - candV0) >= cfg.trackDv && abs(rpm - candRpm0) >= cfg.trackRpm &&
+            (speed > candV0) == (rpm > candRpm0) && abs(lr - candR) <= cfg.trackTol + 1.0 / speed) return true
+        if (rpm < idle + cfg.trackMargin) return false
+        // izleme ardışık örneklerde, oran kararlı kaldıkça sürer
+        if (raw == tr && raw == cand && abs(lr - candR) <= cfg.candTol + 1.0 / speed) return true
+        return recent.any { tracks(t, rpm, speed, it) }
+    }
+
+    /**
+     * [p] (önceki hizalı çift) -> şimdi: devir hızı izliyor. Hız ve devir birlikte yükseliyor ya da ikisi de sabitken
+     * devir rölantinin belirgin üstünde ve sönmüyor (boşta devir rölantiye iner).
+     */
+    private fun tracks(t: Double, rpm: Double, speed: Double, p: Triple<Double, Double, Double>): Boolean {
+        if (!(t - p.first >= cfg.coastMinS && t - p.first <= cfg.coastWinS && p.second >= cfg.minRpm && p.third > 0)) return false
+        if (abs(ln(speed / p.third) - ln(rpm / p.second)) > cfg.trackTol + 1.0 / speed) return false
+        if (speed - p.third >= cfg.trackDv && rpm - p.second >= cfg.trackRpm) return true
+        return rpm >= idleRpm + cfg.steadyMargin && p.second >= idleRpm + cfg.steadyMargin && rpm - p.second >= -cfg.steadyDrop
     }
 
     /** dt sürede devir rp -> rpm hızla düşerken hız vp -> v aynı oranda düşmedi (oran sıçradı): debriyaj. */
@@ -607,6 +649,7 @@ class GearEstimator(
             idleBuf.addLast(rpm); while (idleBuf.size > cfg.idleN) idleBuf.removeFirst()
         }
         var raw = classify(rpm, speed)
+        idleCand = null
         if (raw != NEUTRAL && clutch(t, rpm, speed, raw, recent.lastOrNull())) raw = NEUTRAL
         recent.addLast(Triple(t, rpm, speed))
         while (recent.size > 32 || (recent.isNotEmpty() && t - recent.first().first > cfg.coastWinS + 0.5)) recent.removeFirst()
@@ -615,17 +658,37 @@ class GearEstimator(
             if (state != null && t - lastConsistentT > cfg.unknownHoldS) state = null
         } else {
             lastConsistentT = t
-            if (raw == state) { cand = null; candN = 0 }
-            else if (raw == NEUTRAL) { state = NEUTRAL; cand = null; candN = 0 }   // boşta/debriyaj: histerezissiz, hemen
+            if (raw == NEUTRAL) {                    // boşta/debriyaj: histerezissiz, hemen
+                state = NEUTRAL
+                val ic = idleCand
+                if (ic == null) { cand = null; candN = 0 }
+                else pushCand(t, rpm, speed, ic)     // kanıt bekleyen aday birikir (yayınlanmaz)
+            } else if (raw == state) { cand = null; candN = 0 }
             else {
-                val lr = ln(speed / (rpm / 1000.0))
-                // aday yalnızca oranı kararlıysa birikir (debriyaj bırakılırken/devir sönerken geçici bantlar sayılmaz)
-                if (raw == cand && abs(lr - candR) <= cfg.candTol + 1.0 / speed) candN++
-                else { cand = raw; candN = 1; candT0 = t; candR = lr }
-                if (candN >= cfg.holdN && (state == null || t - candT0 >= cfg.holdS)) { state = raw; cand = null; candN = 0 }
+                pushCand(t, rpm, speed, raw)
+                // boştan: aday boyunca devir ve hız birlikte arttı (oran kararlı): vites takılı, süre beklenmez (boşta devir
+                // ancak gaza basınca artar, hız artmaz; debriyaj kavrarken devir alttan yükselse de hız sabit kalır)
+                val rise = state == NEUTRAL && speed - candV0 >= cfg.trackDv && rpm - candRpm0 >= cfg.trackRpm
+                if (candN >= cfg.holdN && (state == null || rise || t - candT0 >= cfg.holdS)) { state = raw; cand = null; candN = 0 }
             }
         }
         tracker.update(t, rpm, gear)
+    }
+
+    /**
+     * Aday vitese örnek ekler: yalnızca oranı kararlıysa birikir (debriyaj bırakılırken/devir sönerken geçici bantlar
+     * sayılmaz).
+     */
+    private fun pushCand(t: Double, rpm: Double, speed: Double, g: Int) {
+        val lr = ln(speed / (rpm / 1000.0))
+        val tol = cfg.candTol + 1.0 / speed
+        if (g == cand && abs(lr - candR) <= tol) candN++
+        else if (g == cand && abs(lr - candLast[1]) <= tol && !atIdle(rpm)) {
+            // ilk örnekten kaydı (ör. ilk örnek debriyaj kayarken): aday önceki örnekten yeniden başlar. Rölanti bandında
+            // değil: boşta kayarken oran yavaşça kayar, aday onu adım adım izlememeli
+            candN = 2; candT0 = candLast[0]; candR = candLast[1]; candRpm0 = candLast[2]; candV0 = candLast[3]
+        } else { cand = g; candN = 1; candT0 = t; candR = lr; candRpm0 = rpm; candV0 = speed }
+        candLast = doubleArrayOf(t, lr, rpm, speed)
     }
 
     /** [now] anındaki yayınlanabilir durum (hizalı veri eskiyse null = bilinmiyor). */

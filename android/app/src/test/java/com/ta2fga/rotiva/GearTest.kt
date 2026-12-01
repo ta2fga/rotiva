@@ -369,15 +369,19 @@ class GearTest {
      * 10 ms adımlı basit araç: tl = (t, devir, hız), ev = evre başlangıçları. Evreler: stop(s), acc(vites, v, a) (1. viteste
      * kalkışta kavrama kaydırır), cruise(s), egdec(v, a) viteste motor freni, shift(yeni, debriyaj_s) (debriyaj basılıyken
      * devir rölantiye söner), neutral(v, a) debriyaj + boşta kayma (devir rölantiye söner).
+     * marks: tüm evre başlangıçları sırayla; idle: rölanti devri (soğuk motor için yüksek).
      */
-    private inner class Car(ratios: DoubleArray, phases: List<Ph>, tau: Double = 0.25) {
+    private inner class Car(ratios: DoubleArray, phases: List<Ph>, tau: Double = 0.25, idle: Double = this@GearTest.IDLE) {
         val tl = ArrayList<Triple<Double, Double, Double>>()
         val ev = HashMap<String, Double>()
+        val marks = ArrayList<Pair<String, Double>>()
         val T: Double
         init {
+            val IDLE = idle
             var v = 0.0; var rpm = IDLE; var g = 0; var t = 0.0; val dt = 0.01
             for (ph in phases) {
                 ev[ph.k] = t
+                marks.add(ph.k to t)
                 var n = 0
                 while (true) {
                     when (ph.k) {
@@ -556,6 +560,78 @@ class GearTest {
         }
         assertEquals(NEUTRAL, seen.last())
         assertTrue(seen.toString(), seen.drop(5).none { it != null && it >= 1 })
+    }
+
+    /** 2 -> 3 geçişi rölanti bandına (rölanti + ~130) iniyor, sonra 3. viteste sabit ve yavaşça rölanti + 70'e inerek gidiş:
+     *  geçişteki kısa N'den sonra 3. vites ~1 sn içinde gösterilir ve hep korunur (belirsizlikte vites tutulur). */
+    @Test fun slowThirdNearIdleIsKeptNotNeutral() {
+        for (ratios in listOf(X125, BE4)) {
+            val v3 = ratios[2] * (IDLE + 130) / 1000
+            for (seed in 1L..3L) {
+                val ph = upto(ratios, 1, ratios[0] * 2.0) + listOf(Ph("shift", 2.0, 0.4), Ph("acc", 2.0, v3 + 0.6, 1.0),
+                    Ph("shift", 3.0, 0.4), Ph("cruise", 2.0), Ph("egdec", ratios[2] * (IDLE + 70) / 1000, 0.15), Ph("cruise", 8.0))
+                val c = Car(ratios, ph)
+                val g = learnedEst(ratios)
+                val pub = poll(c, g, seed)
+                val t3 = c.ev["shift"]!! + 0.6                 // debriyaj bırakıldı (0,4 + 0,2 sn)
+                val seg = pub.filter { it.t >= t3 + 1.2 }.map { it.s }
+                assertTrue("$seed ${seg.toSet()}", seg.isNotEmpty() && seg.all { it == 3 })
+                assertTrue((2 to 3) in g.shifts.map { it.fromGear to it.toGear })
+            }
+        }
+    }
+
+    /** Ekonomik sürüş (1600 d/dk'da vites büyütme): her geçişte yeni vites debriyaj bırakıldıktan sonra hızla gösterilir
+     *  (<= 1,4 sn; okuma aralığı ~0,2-0,4 sn), tüm geçişler kaydedilir, sonra N yok. */
+    @Test fun ecoUpshiftsReacquireNewGearQuickly() {
+        for (ratios in listOf(X125, BE4)) for (seed in 1L..3L) {
+            val ph = arrayListOf(Ph("stop", 4.0))
+            for (gg in 1..3) { ph.add(Ph("acc", gg.toDouble(), ratios[gg - 1] * 1.6, 1.0)); ph.add(Ph("shift", gg + 1.0, 0.35)) }
+            ph.add(Ph("acc", 4.0, ratios[3] * 1.5, 0.6)); ph.add(Ph("cruise", 3.0))
+            val c = Car(ratios, ph)
+            val g = learnedEst(ratios)
+            val pub = poll(c, g, seed)
+            assertEquals("$seed", listOf(1 to 2, 2 to 3, 3 to 4), g.shifts.map { it.fromGear to it.toGear })
+            val starts = c.marks.filter { it.first == "shift" }.map { it.second }
+            for ((i, gg) in (2..4).withIndex()) {
+                val te = starts[i] + 0.55
+                val shown = pub.first { it.t >= te && it.s == gg }.t
+                assertTrue("$seed $gg ${shown - te}", shown - te <= 1.4)
+                val nxt = starts.getOrElse(i + 1) { c.T }
+                assertFalse("$seed $gg", pub.any { it.t >= shown && it.t < nxt && it.s == NEUTRAL })
+            }
+        }
+    }
+
+    /** Soğuk motor rölantisi 1060 d/dk (eski üst sınır 1000'in üstünde): öğrenilir; viteste vites, boşa alıp kırmızıya
+     *  kayarken hemen N, sahte vites/geçiş yok. */
+    @Test fun coldIdleAbove1000IsLearnedAndCoastIsNeutral() {
+        for (ratios in listOf(X125, BE4)) for ((gear, v0) in listOf(3 to 45.0, 4 to 60.0)) for (seed in 1L..3L) {
+            val c = Car(ratios, upto(ratios, gear, v0) + listOf(Ph("cruise", 4.0), Ph("neutral", 0.0, 1.0), Ph("stop", 2.0)), idle = 1060.0)
+            val g = learnedEst(ratios)
+            val pub = poll(c, g, seed)
+            assertEquals(1060.0, g.idleRpm, 15.0)
+            val td = c.ev["neutral"]!!; val ts = c.ev["stopped"]!!
+            val msg = "$gear $v0 $seed"
+            assertTrue(msg, pub.filter { it.t >= td - 1.0 && it.t < td }.all { it.s == gear })
+            val tn = pub.first { it.t >= td && it.s == NEUTRAL }.t
+            assertTrue("$msg ${tn - td}", tn - td <= 0.6)
+            assertEquals(msg, setOf<Int?>(NEUTRAL), pub.filter { it.t >= tn && it.t <= ts + 1.0 }.map { it.s }.toSet())
+            assertEquals(msg, emptyList<Shift>(), g.shifts.filter { it.t >= td })
+        }
+    }
+
+    /** Kısa 1. vites kalkışı (kavrama ~1150 d/dk'da, ~1 sn sonra 1600'de 2.'ye): 1. vites gösterilir ve 1 -> 2 geçişi
+     *  kaydedilir. */
+    @Test fun shortFirstGearLaunchIsShown() {
+        for (ratios in listOf(X125, BE4)) for (seed in 1L..5L) {
+            val c = Car(ratios, listOf(Ph("stop", 4.0), Ph("acc", 1.0, ratios[0] * 1.6, 1.2), Ph("shift", 2.0, 0.3),
+                Ph("acc", 2.0, ratios[1] * 1.6, 1.0), Ph("cruise", 2.0)))
+            val g = learnedEst(ratios)
+            val pub = poll(c, g, seed)
+            assertTrue("$seed", pub.any { it.s == 1 })
+            assertEquals("$seed", listOf(1 to 2), g.shifts.map { it.fromGear to it.toGear })
+        }
     }
 
     @Test fun engineOffSampleInWindowGivesSameResultAsPython() {
