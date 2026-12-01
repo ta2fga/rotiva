@@ -7,6 +7,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -78,7 +80,9 @@ fun ReportScreen(id: String, onBack: () -> Unit) {
 fun shareReport(ctx: Context, r: TripReport, id: String) {
     val dir = File(ctx.cacheDir, "reports").apply { mkdirs() }
     val f = File(dir, "Rotiva-Rapor-$id.html")
-    f.writeText(reportHtml(r, "Sürüş Raporu " + fmtDate(r.startTs)), Charsets.UTF_8)
+    // grafikte başlangıçta açık seriler = uygulamadaki son seçim; okuyucu HTML'de düğmelerle değiştirebilir
+    val sel = decodeSeries(runCatching { Engine.prefs.speedChartSeries }.getOrNull())
+    f.writeText(reportHtml(r, "Sürüş Raporu " + fmtDate(r.startTs), sel), Charsets.UTF_8)
     val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".fileprovider", f)
     val send = Intent(Intent.ACTION_SEND).apply {
         type = "text/html"; putExtra(Intent.EXTRA_STREAM, uri); putExtra(Intent.EXTRA_SUBJECT, "Sürüş Raporu")
@@ -203,12 +207,15 @@ fun Legend(t: String, c: Color) {
 /**
  * Hız grafiği seri seçicisi: her çip serinin renginde (lejant görevi de görür). Seçili çipte onay işareti,
  * seçili olmayanda soluk renk noktası. Son seçili seri kapatılamaz (bkz. [toggleSeries]).
+ * Dar ekranda çipler alt satıra kayar (yatay kaydırma yok: hepsi her zaman görünür).
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SeriesChips(visible: Set<SpeedSeries>, available: Set<SpeedSeries>, colors: Map<SpeedSeries, Color>, evC: Color,
                 onToggle: (SpeedSeries) -> Unit) {
-    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(bottom = 2.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+    FlowRow(Modifier.fillMaxWidth().padding(bottom = 2.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Göster:", Modifier.align(Alignment.CenterVertically),
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         SpeedSeries.values().forEach { s ->
             val c = colors[s] ?: MaterialTheme.colorScheme.primary
             val on = s in visible
@@ -227,7 +234,7 @@ fun SeriesChips(visible: Set<SpeedSeries>, available: Set<SpeedSeries>, colors: 
                     borderColor = c.copy(alpha = 0.5f), selectedBorderColor = c, selectedBorderWidth = 1.dp),
             )
         }
-        Legend("Olay", evC)
+        Box(Modifier.align(Alignment.CenterVertically)) { Legend("Olay", evC) }
     }
 }
 

@@ -72,6 +72,12 @@ def drive_test(app, w):
     # oran ve sayaç uzunlukları farklı (eski/yarışlı kayıt): rapor çökmez, eksik sayaç "tahmin"
     j2 = dict(j, ratios=[9.0, 15.6, 23.4, 31.2, 39.0, 46.8], gear_counts=[50, 50, 50, 50, 50])
     assert "6. vites 46.8 (tahmin)" in report.build_trip_html(j2, S)
+    # grafikte gösterilecek seriler: varsayılan Hız + Vites; seçim kalıcı ve grafiğe yansır
+    assert not page.series.boxes["rpm"].isChecked() and "rpm" not in page.chart.shown()
+    page.series.boxes["rpm"].setChecked(True)
+    assert w.state.settings.chart_series == ["speed", "rpm", "gear"] and "rpm" in page.chart.shown()
+    page.series.boxes["rpm"].setChecked(False)
+    assert w.state.settings.chart_series == ["speed", "gear"]
     w.grab()
     print("sürüş testi OK:", j["total"], len(S), "örnek")
 

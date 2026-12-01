@@ -47,6 +47,17 @@ class Settings:
         self.data["theme"] = name
         self.save()
 
+    @property
+    def chart_series(self) -> list:
+        """Sürüş grafiğinde (ve HTML raporda) açık seriler: speed / rpm / gear."""
+        from .chart import normalize_series
+        return normalize_series(self.data.get("chart_series"))
+
+    def set_chart_series(self, keys):
+        from .chart import normalize_series
+        self.data["chart_series"] = normalize_series(keys)
+        self.save()
+
     def get(self, k, default=None):
         return self.data.get(k, default)
 

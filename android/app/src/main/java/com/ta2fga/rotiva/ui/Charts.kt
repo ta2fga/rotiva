@@ -15,6 +15,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -52,10 +53,16 @@ fun ProfileChart(
             },
     ) {
         if (pts.size < 2) return@Canvas
-        val left = 46.dp.toPx(); val bottom = 20.dp.toPx(); val top = 6.dp.toPx(); val right = 10.dp.toPx()
+        val axis = if (kind == ChartKind.SPEED) speedAxis(visible, pts) else null
+        // hız grafiğinde üstte eksenin birimi (eksenin ait olduğu serinin renginde) için yer bırakılır
+        val left = 46.dp.toPx(); val bottom = 20.dp.toPx(); val top = (if (axis != null) 18 else 6).dp.toPx(); val right = 10.dp.toPx()
         val w = size.width - left - right; val h = size.height - top - bottom
         val x0 = xs.first(); val x1 = max(xs.last(), x0 + 1e-6)
-        val axis = if (kind == ChartKind.SPEED) speedAxis(visible, pts) else null
+        if (axis != null) {
+            val ac = when (axis.series) { SpeedSeries.SPEED -> lineC; SpeedSeries.RPM -> rpmC; SpeedSeries.GEAR -> gearC }
+            val u = tm.measure(axis.series.unit, TextStyle(fontSize = 11.sp, color = ac, fontWeight = FontWeight.SemiBold))
+            drawText(u, topLeft = Offset(max(0f, left - u.size.width - 6.dp.toPx()), 0f))
+        }
         val yTicks = axis?.ticks ?: niceTicks(pts.minOf { it.alt!! }, pts.maxOf { it.alt!! }, 4)
         val yLo = yTicks.niceMin; val yHi = max(yTicks.niceMax, yLo + 1e-6)
         val xTicks = niceTicks(x0, x1, 5)

@@ -53,6 +53,9 @@ fun speedTooltip(p: TrackPoint): String = speedTooltip(p, SpeedSeries.values().t
 /** Hız grafiğinde açılıp kapatılabilen seriler. Sıra, Y ekseninin hangi seriye ait olacağını belirler (ilk görünen). */
 enum class SpeedSeries(val label: String, val unit: String) { SPEED("Hız", "km/s"), RPM("Devir", "dev/dk"), GEAR("Vites", "vites") }
 
+/** Düğme/lejant metni: "Hız (km/s)", "Devir (dev/dk)", "Vites" (birimi kendi adı olan vitese birim eklenmez). */
+val SpeedSeries.caption: String get() = if (this == SpeedSeries.GEAR) label else "$label ($unit)"
+
 /** Varsayılan: Hız + Vites (devir ayrı ölçekte çizildiği için en çok kalabalık yapan seri o). */
 val DEFAULT_SPEED_SERIES: Set<SpeedSeries> = setOf(SpeedSeries.SPEED, SpeedSeries.GEAR)
 
@@ -75,10 +78,15 @@ fun seriesTop(s: SpeedSeries, pts: List<TrackPoint>): Double = when (s) {
     SpeedSeries.GEAR -> max(6.0, (pts.mapNotNull { it.gear }.maxOrNull() ?: 0) + 1.0)   // 4..7 vites
 }
 
-/** Serinin işaretleri: vitesler tam sayı adımlı, diğerleri ~4 aralık. */
+/**
+ * Serinin işaretleri: vitesler tam sayı adımlı, diğerleri ~4 aralık. Ölçek 0..niceMax olduğundan işaretler de
+ * niceMax'a kadar gider (tavan yuvarlak değilse en üst çizgi/etiket eksik kalmasın).
+ */
 fun seriesTicks(s: SpeedSeries, pts: List<TrackPoint>): Ticks {
     val top = seriesTop(s, pts)
-    return niceTicks(0.0, top, if (s == SpeedSeries.GEAR) top.toInt() else 4)
+    val t = niceTicks(0.0, top, if (s == SpeedSeries.GEAR) top.toInt() else 4)
+    val n = Math.round(t.niceMax / t.step).toInt()
+    return Ticks(List(n + 1) { it * t.step }, t.step, 0.0, t.niceMax)
 }
 
 /** Sol Y ekseni: görünen ilk serinin (Hız > Devir > Vites) ölçeği, birimi ve işaretleri. */

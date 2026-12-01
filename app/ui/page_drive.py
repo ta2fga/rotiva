@@ -11,6 +11,8 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, Q
                                QScrollArea, QFileDialog, QMessageBox, QComboBox)
 
 from .. import report
+from ..chart import (CHART_SERIES, SERIES_LABEL, SERIES_UNIT, axis_series, effective_series, fmt_tick,
+                     normalize_series, series_caption, series_scale, series_value, series_with_data, toggle_series)
 from ..gear import GEAR_COUNTS
 from ..state import AppState
 from ..trip import list_trips, read_samples
@@ -37,17 +39,27 @@ STATUS_TEXT = {"lost": "Bağlantı koptu – yeniden bağlanılıyor (kayıt dur
 
 
 class TripChart(QWidget):
-    """Hız / devir / vites zaman grafiği + olay işaretleri."""
+    """Hız / devir / vites zaman grafiği + olay işaretleri. Yalnız [visible] seriler çizilir; her seri kendi
+    0..üst ölçeğindedir, sol eksen görünen ilk serinin (Hız > Devir > Vites) ölçeğini ve birimini gösterir."""
 
-    def __init__(self):
+    def __init__(self, visible=None):
         super().__init__()
         self.setMinimumHeight(240)
         self.S: list = []
         self.events: list = []
+        self.visible: list = normalize_series(visible)
 
     def set_data(self, samples, events):
         self.S, self.events = samples, events
         self.update()
+
+    def set_visible(self, keys):
+        self.visible = normalize_series(keys)
+        self.update()
+
+    def shown(self) -> list:
+        """Gerçekte çizilen seriler (seçimin bu sürüşte verisi olan kısmı)."""
+        return effective_series(self.visible, series_with_data(self.S))
 
     def paintEvent(self, _):
         p = QPainter(self)
@@ -56,47 +68,55 @@ class TripChart(QWidget):
         p.setBrush(QColor(theme.PANEL))
         p.setPen(QPen(QColor(theme.BORDER), 1))
         p.drawRoundedRect(r, 12, 12)
-        plot = r.adjusted(14, 34, -14, -22)
-        p.setPen(QPen(QColor(theme.BORDER), 1, Qt.DotLine))
-        for i in range(5):
-            y = plot.top() + plot.height() * i / 4
-            p.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
+        plot = r.adjusted(52, 26, -14, -22)
         S = self.S
-        gmax = max([5] + [s.gear for s in S if s.gear]) + 0.5          # 4..7 vites
         if len(S) < 2:
             p.setPen(QColor(theme.MUTED))
             p.drawText(r, Qt.AlignCenter, "Veri yok")
             p.end()
             return
+        shown = self.shown()
+        ax = axis_series(shown)
+        scale = {k: series_scale(k, S) for k in CHART_SERIES}
+        top, ticks = scale[ax]
+        fm = p.fontMetrics()
+        for v in ticks:                                       # ızgara + sol eksen (ilk görünen serinin ölçeği)
+            y = plot.bottom() - plot.height() * v / top
+            p.setPen(QPen(QColor(theme.BORDER), 1, Qt.DotLine))
+            p.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
+            p.setPen(QColor(theme.MUTED))
+            t = fmt_tick(v)
+            p.drawText(QPointF(plot.left() - 6 - fm.horizontalAdvance(t), y + fm.ascent() / 2 - 1), t)
+        ci = {"speed": 0, "rpm": 1, "gear": 2}
+        p.setPen(QColor(theme.SERIES_COLORS[ci[ax]]))
+        unit = SERIES_UNIT[ax]
+        p.drawText(QPointF(plot.left() - 6 - fm.horizontalAdvance(unit), r.top() + 18), unit)
         t0, t1 = S[0].t, S[-1].t
         span = max(t1 - t0, 1.0)
         X = lambda t: plot.left() + plot.width() * (t - t0) / span          # noqa: E731
-        series = [("Hız (km/s)", lambda s: s.speed, 160.0, 0), ("Devir (d/dk)", lambda s: s.rpm, 4500.0, 1),
-                  ("Vites", lambda s: s.gear, gmax, 2)]
-        x = plot.left() + 4
-        for name, fn, vmax, ci in series:
-            col = QColor(theme.SERIES_COLORS[ci])
+        for key in ("rpm", "speed", "gear"):                  # vites en üstte (basamaklı, ince)
+            if key not in shown:
+                continue
+            vmax = scale[key][0]
+            col = QColor(theme.SERIES_COLORS[ci[key]])
             path, last = QPainterPath(), None
             for s in S:
-                v = fn(s)
+                v = series_value(key, s)
                 if v is None:
                     last = None
                     continue
                 pt = QPointF(X(s.t), plot.bottom() - plot.height() * max(0.0, min(1.0, v / vmax)))
                 if last is None:
                     path.moveTo(pt)
-                elif name == "Vites":
+                elif key == "gear":
                     path.lineTo(QPointF(pt.x(), last.y()))
                     path.lineTo(pt)
                 else:
                     path.lineTo(pt)
                 last = pt
-            p.setPen(QPen(col, 2 if name != "Vites" else 1.5))
+            p.setPen(QPen(col, 2 if key != "gear" else 1.5))
             p.setBrush(Qt.NoBrush)
             p.drawPath(path)
-            p.setPen(col)
-            p.drawText(QPointF(x, r.top() + 22), "● " + name)
-            x += p.fontMetrics().horizontalAdvance("● " + name) + 18
         for e in self.events:
             col = QColor(theme.CRIT if e["type"] in CRIT_EVENTS else theme.WARN)
             ex = X(S[0].t + e["t"])
@@ -107,8 +127,76 @@ class TripChart(QWidget):
             p.drawEllipse(QPointF(ex, plot.top() + 4), 5, 5)
         p.setPen(QColor(theme.MUTED))
         p.drawText(QPointF(plot.left(), r.bottom() - 6), "0")
-        p.drawText(QPointF(plot.right() - 60, r.bottom() - 6), fmt_dur(span))
+        p.drawText(QPointF(plot.right() - fm.horizontalAdvance(fmt_dur(span)), r.bottom() - 6), fmt_dur(span))
         p.end()
+
+
+class SeriesToggles(QWidget):
+    """Grafikte gösterilecek değerler: renkli onay kutuları (lejant görevi de görür). Son açık seri kapatılamaz;
+    bu sürüşte verisi olmayan seri devre dışıdır. Seçim değişince on_change(liste) çağrılır."""
+
+    def __init__(self, selected, on_change):
+        super().__init__()
+        self.selected = normalize_series(selected)
+        self.available = set(CHART_SERIES)
+        self.on_change = on_change
+        h = QHBoxLayout(self)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(14)
+        cap = QLabel("Grafikte göster:")
+        cap.setObjectName("muted")
+        h.addWidget(cap)
+        self.boxes = {}
+        for k in CHART_SERIES:
+            cb = QCheckBox(series_caption(k))
+            cb.toggled.connect(lambda _on, key=k: self._toggle(key))
+            h.addWidget(cb)
+            self.boxes[k] = cb
+        self.ev = QLabel("- - olay")
+        h.addWidget(self.ev)
+        h.addStretch(1)
+        self.restyle()
+        self._sync()
+
+    def set_available(self, avail):
+        self.available = set(avail) or set(CHART_SERIES)
+        self._sync()
+
+    def shown(self) -> list:
+        return effective_series(self.selected, self.available)
+
+    def _toggle(self, key):
+        nxt = toggle_series(self.selected, key, self.available)
+        changed = nxt != self.selected
+        self.selected = nxt
+        self._sync()
+        if changed:
+            self.on_change(list(nxt))
+
+    def _sync(self):
+        shown = self.shown()
+        for k, cb in self.boxes.items():
+            cb.blockSignals(True)
+            cb.setChecked(k in shown)
+            has = k in self.available
+            cb.setEnabled(has)
+            cb.setText(series_caption(k) + ("" if has else " - veri yok"))
+            cb.setToolTip("Bu sürüşte veri yok" if not has else
+                          "Son açık değer kapatılamaz" if shown == [k] else f"{SERIES_LABEL[k]} çizgisini aç/kapat")
+            cb.blockSignals(False)
+
+    def restyle(self):
+        for i, k in enumerate(CHART_SERIES):
+            col = theme.SERIES_COLORS[i] if i < len(theme.SERIES_COLORS) else theme.TEXT
+            # kutu serinin renginde: açık = dolu, kapalı = yalnız çerçeve (her temada belirgin)
+            self.boxes[k].setStyleSheet(
+                f"QCheckBox{{color:{col};font-weight:600;spacing:6px;}}"
+                f"QCheckBox::indicator{{width:14px;height:14px;border:2px solid {col};border-radius:4px;"
+                f"background:transparent;}}"
+                f"QCheckBox::indicator:checked{{background:{col};}}"
+                f"QCheckBox:disabled{{color:{theme.MUTED};font-weight:400;}}"
+                f"QCheckBox::indicator:disabled{{border:2px dashed {theme.MUTED};background:transparent;}}")
+        self.ev.setStyleSheet(f"color:{theme.CRIT};")
 
 
 class DriveModeView(QWidget):
@@ -294,7 +382,10 @@ class DrivePage(QWidget):
         self.tips.setWordWrap(True)
         self.tips.setTextFormat(Qt.RichText)
         dl.addWidget(self.tips)
-        self.chart = TripChart()
+        sel = state.settings.chart_series
+        self.chart = TripChart(sel)
+        self.series = SeriesToggles(sel, self._on_series)
+        dl.addWidget(self.series)
         dl.addWidget(self.chart)
         self.ev_lbl = QLabel("")
         self.ev_lbl.setObjectName("muted")
@@ -321,7 +412,13 @@ class DrivePage(QWidget):
     def restyle(self):
         self.banner.setStyleSheet(theme.banner_style("warn"))
         self.mode.restyle()
+        self.series.restyle()
         self._show(self.cur, self.cur_samples)
+
+    # --- ayar: grafikte gösterilecek seriler (kalıcı; HTML rapor da aynı seçimle açılır)
+    def _on_series(self, keys: list):
+        self.state.settings.set_chart_series(keys)
+        self.chart.set_visible(keys)
 
     # --- ayar: vites sayısı
     def _on_gear_count(self, _idx: int):
@@ -461,6 +558,7 @@ class DrivePage(QWidget):
         self.tips.setText("".join(
             f"<p style='margin:2px 0'><span style='color:{theme.OK if t['kind'] == 'good' else theme.WARN}'>"
             f"{'✔' if t['kind'] == 'good' else '●'}</span> {t['text']}</p>" for t in tips) or "—")
+        self.series.set_available(series_with_data(S))
         self.chart.set_data(S, j.get("events", []))
         ev = j.get("events", [])
         self.ev_lbl.setText("Olaylar: " + (" · ".join(f"{e['t']:.0f}. sn {e['label']} ({e['text']})" for e in ev)
@@ -478,7 +576,8 @@ class DrivePage(QWidget):
         p, _ = QFileDialog.getSaveFileName(self, "HTML rapor kaydet",
                                            f"surus_raporu_{self.cur['id']}.html", "HTML (*.html)")
         if p:
-            report.save_html(p, report.build_trip_html(self.cur, self.cur_samples))
+            report.save_html(p, report.build_trip_html(self.cur, self.cur_samples,
+                                                         visible=self.state.settings.chart_series))
 
     def showEvent(self, e):
         super().showEvent(e)
