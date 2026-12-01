@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -28,6 +29,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -35,14 +40,23 @@ import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.addPathNodes
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.ta2fga.rotiva.core.DRIVE_CATEGORY
 import com.ta2fga.rotiva.core.DRIVE_GEAR
 import com.ta2fga.rotiva.core.DRIVE_SPEED
@@ -50,6 +64,7 @@ import com.ta2fga.rotiva.core.Item
 import com.ta2fga.rotiva.core.Status
 import com.ta2fga.rotiva.core.fitValueSize
 import com.ta2fga.rotiva.core.fmtElapsed
+import com.ta2fga.rotiva.core.fullscreenCornerIndex
 import com.ta2fga.rotiva.core.fullscreenLayout
 import com.ta2fga.rotiva.core.statusOf
 import com.ta2fga.rotiva.data.SpeedUnit
@@ -80,13 +95,21 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
 @Composable
 fun ImmersiveMode() {
     val view = LocalView.current
-    DisposableEffect(view) {
+    val owner = LocalLifecycleOwner.current
+    DisposableEffect(view, owner) {
         val window = view.context.findActivity()?.window
         val ctrl = window?.let { WindowCompat.getInsetsController(it, view) }
-        ctrl?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        ctrl?.hide(WindowInsetsCompat.Type.systemBars())
-        window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        fun apply() {
+            ctrl?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            ctrl?.hide(WindowInsetsCompat.Type.systemBars())
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        apply()
+        // arka plandan dönünce (özellikle eski Android sürümlerinde sistem çubukları geri gelebilir) yeniden uygula
+        val obs = LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_RESUME) apply() }
+        owner.lifecycle.addObserver(obs)
         onDispose {
+            owner.lifecycle.removeObserver(obs)
             ctrl?.show(WindowInsetsCompat.Type.systemBars())
             window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
@@ -103,14 +126,44 @@ fun DriveFullscreen(shown: List<Item>, valueOf: (String) -> Double?, gearLabel: 
     val hero = shown.firstOrNull { it.key == DRIVE_SPEED }
     val others = shown.filter { it.key != DRIVE_SPEED }
     val gap = 8.dp
+    val density = LocalDensity.current
+    var corner by remember { mutableStateOf(DpSize.Zero) }       // köşe düğmelerinin boyu (ölçülür)
+    // köşe düğmeleri: kayıt göstergesi + çıkış (yarı saydam, küçük); altında kalan kutunun köşesinden 4 dp içeride
     @Composable
-    fun tile(item: Item, modifier: Modifier) = FullscreenTile(item, valueOf(item.key), su, tu,
-        text = if (item.key == DRIVE_GEAR) gearLabel else null, stale = item.key in stale, modifier = modifier)
+    fun cornerControls(modifier: Modifier) {
+        Row(modifier.padding(4.dp).onSizeChanged { with(density) { corner = DpSize(it.width.toDp(), it.height.toDp()) } },
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            val scrim = MaterialTheme.colorScheme.background.copy(alpha = 0.55f)
+            val fg = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f)
+            if (trip.active) {
+                val ex = LocalExtra.current
+                val elapsed = fmtElapsed(trip.durationS)
+                Row(Modifier.background(scrim, RoundedCornerShape(50)).padding(horizontal = 10.dp, vertical = 4.dp)
+                    .clearAndSetSemantics { contentDescription = (if (trip.paused) "Kayıt duraklatıldı, süre " else "Kayıt sürüyor, süre ") + elapsed },
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(8.dp).background(if (trip.paused) ex.warn else ex.crit, CircleShape))
+                    Spacer(Modifier.size(6.dp))
+                    Text(elapsed, fontSize = 13.sp, color = fg)
+                }
+            }
+            IconButton(onClick = onExit, modifier = Modifier.size(40.dp).background(scrim, CircleShape)) {
+                Icon(FullscreenExitIcon, "Tam ekrandan çık", tint = fg)
+            }
+        }
+    }
 
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         BoxWithConstraints(Modifier.fillMaxSize().padding(gap)) {
             val landscape = maxWidth > maxHeight
             val lay = fullscreenLayout(others.size, hero != null, landscape)
+            // köşe düğmelerinin altında kalan kutu: başlığı düğmelere yer bırakır
+            val cornerKey = when (val i = fullscreenCornerIndex(others.size, hero != null, landscape)) {
+                null -> null; -1 -> hero?.key; else -> others.getOrNull(i)?.key
+            }
+            @Composable
+            fun tile(item: Item, modifier: Modifier) = FullscreenTile(item, valueOf(item.key), su, tu,
+                text = if (item.key == DRIVE_GEAR) gearLabel else null, stale = item.key in stale, modifier = modifier,
+                reserveTopEnd = if (item.key == cornerKey) corner else DpSize.Zero)
             @Composable
             fun grid(modifier: Modifier) {
                 Column(modifier, verticalArrangement = Arrangement.spacedBy(gap)) {
@@ -123,11 +176,16 @@ fun DriveFullscreen(shown: List<Item>, valueOf: (String) -> Double?, gearLabel: 
             }
             when {
                 shown.isEmpty() -> Text("Gösterilecek değer yok. Tam ekrandan çıkıp 'Düzenle' ile değer ekleyin.",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.align(Alignment.Center))
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center,
+                    modifier = Modifier.align(Alignment.Center).padding(horizontal = 24.dp))
                 hero == null -> grid(Modifier.fillMaxSize())
                 others.isEmpty() -> tile(hero, Modifier.fillMaxSize())
                 lay.heroSide -> Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(gap)) {
-                    tile(hero, Modifier.weight(1f).fillMaxHeight())
+                    // yatay: köşe düğmeleri büyük hız kutusunun köşesinde (sağdaki küçük kutuların başlığını örtmesin)
+                    Box(Modifier.weight(1f).fillMaxHeight()) {
+                        tile(hero, Modifier.fillMaxSize())
+                        cornerControls(Modifier.align(Alignment.TopEnd))
+                    }
                     grid(Modifier.weight(1f).fillMaxHeight())
                 }
                 else -> Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(gap)) {
@@ -136,24 +194,7 @@ fun DriveFullscreen(shown: List<Item>, valueOf: (String) -> Double?, gearLabel: 
                     grid(Modifier.fillMaxWidth().weight(lay.rows.toFloat()))
                 }
             }
-        }
-        // köşede: kayıt göstergesi + çıkış (yarı saydam, küçük)
-        Row(Modifier.align(Alignment.TopEnd).padding(gap + 4.dp), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            val scrim = MaterialTheme.colorScheme.background.copy(alpha = 0.55f)
-            val fg = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f)
-            if (trip.active) {
-                val ex = LocalExtra.current
-                Row(Modifier.background(scrim, RoundedCornerShape(50)).padding(horizontal = 10.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(8.dp).background(if (trip.paused) ex.warn else ex.crit, CircleShape))
-                    Spacer(Modifier.size(6.dp))
-                    Text(fmtElapsed(trip.durationS), fontSize = 13.sp, color = fg)
-                }
-            }
-            IconButton(onClick = onExit, modifier = Modifier.size(40.dp).background(scrim, CircleShape)) {
-                Icon(FullscreenExitIcon, "Tam ekrandan çık", tint = fg)
-            }
+            if (!lay.heroSide) cornerControls(Modifier.align(Alignment.TopEnd))
         }
     }
 }
@@ -161,7 +202,7 @@ fun DriveFullscreen(shown: List<Item>, valueOf: (String) -> Double?, gearLabel: 
 /** Tam ekran kutusu: ad üstte, değer kalan alanı dolduracak boyda ortada. */
 @Composable
 fun FullscreenTile(item: Item, v: Double?, su: SpeedUnit, tu: TempUnit, modifier: Modifier = Modifier,
-                   text: String? = null, stale: Boolean = false) {
+                   text: String? = null, stale: Boolean = false, reserveTopEnd: DpSize = DpSize.Zero) {
     val ex = LocalExtra.current
     val (num, unit) = formatValue(item, v, su, tu)
     val txt = text ?: num
@@ -171,7 +212,11 @@ fun FullscreenTile(item: Item, v: Double?, su: SpeedUnit, tu: TempUnit, modifier
     Card(modifier, shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = ex.card),
         border = BorderStroke(ex.borderWidth.dp, ex.border)) {
         Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
-            Text(item.name, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+            // köşe düğmelerinin altındaki kutuda başlık sağda düğmelere yer bırakır, değer düğmelerin altından başlar.
+            // Uzun ad kelime sınırında kesilip yanıltıcı kısalmasın ("Sürüş Mesafesi" → "Sürüş"): tek satır + "…".
+            Text(item.name, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(end = reserveTopEnd.width).heightIn(min = (reserveTopEnd.height - 4.dp).coerceAtLeast(0.dp)))
             BoxWithConstraints(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                 val density = LocalDensity.current
                 // birim, değerin ~%30'u boyunda: genişlik hesabında yaklaşık yarım karakter sayılır

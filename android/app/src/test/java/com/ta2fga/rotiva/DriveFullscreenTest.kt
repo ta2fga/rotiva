@@ -3,6 +3,7 @@ package com.ta2fga.rotiva
 import com.ta2fga.rotiva.core.FullscreenLayout
 import com.ta2fga.rotiva.core.fitValueSize
 import com.ta2fga.rotiva.core.fmtElapsed
+import com.ta2fga.rotiva.core.fullscreenCornerIndex
 import com.ta2fga.rotiva.core.fullscreenLayout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -73,5 +74,26 @@ class DriveFullscreenTest {
         assertEquals("59:59", fmtElapsed(3599.0))
         assertEquals("1:00:00", fmtElapsed(3600.0))
         assertEquals("2:03:04", fmtElapsed(7384.0))
+    }
+
+    @Test fun cornerTileUnderExitButton() {
+        // dikey, hız var: hız kutusu üstte tam genişlik → köşede hız
+        assertEquals(-1, fullscreenCornerIndex(6, hasHero = true, landscape = false))
+        // yatay, hız solda: düğmeler hız kutusunun köşesinde (sağdaki küçük kutuların başlığı örtülmez)
+        assertEquals(-1, fullscreenCornerIndex(6, hasHero = true, landscape = true))
+        assertEquals(-1, fullscreenCornerIndex(13, hasHero = true, landscape = true))
+        // hız yok: ızgaranın ilk satırının son kutusu; ilk satır dolu değilse son kutu
+        assertEquals(0, fullscreenCornerIndex(3, hasHero = false, landscape = false))
+        assertEquals(3, fullscreenCornerIndex(4, hasHero = false, landscape = true))
+        assertEquals(0, fullscreenCornerIndex(1, hasHero = false, landscape = true))
+        // yalnızca hız / hiç kutu yok
+        assertEquals(-1, fullscreenCornerIndex(0, hasHero = true, landscape = true))
+        assertEquals(null, fullscreenCornerIndex(0, hasHero = false, landscape = false))
+        // her düzende köşe indeksi geçerli bir kutuya düşer
+        for (n in 1..20) for (hero in listOf(true, false)) for (land in listOf(true, false)) {
+            val i = fullscreenCornerIndex(n, hero, land)!!
+            assertTrue("n=$n", i in -1 until n)
+            assertEquals("n=$n", hero, i == -1)
+        }
     }
 }

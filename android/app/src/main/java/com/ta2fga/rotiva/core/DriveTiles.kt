@@ -108,3 +108,16 @@ fun fmtElapsed(seconds: Double): String {
     val h = t / 3600; val m = (t % 3600) / 60; val s = t % 60
     return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
 }
+
+/**
+ * Tam ekranda köşe düğmelerinin (kayıt göstergesi + çıkış) üstüne bindiği kutu: -1 → hız kutusu, 0.. → hız dışındaki
+ * kutulardan o sıradaki, null → kutu yok. Hız kutusu varsa düğmeler hep onun sağ üst köşesindedir (dikeyde üstte tam
+ * genişlik, yatayda sol yarı): büyük kutuda yer boldur, küçük kutuların başlığı örtülmez. Yoksa ızgaranın ilk
+ * satırının son kutusu. Bu kutunun başlığı düğmelere yer bırakır.
+ */
+fun fullscreenCornerIndex(others: Int, hasHero: Boolean, landscape: Boolean): Int? {
+    val n = others.coerceAtLeast(0)
+    if (hasHero) return -1
+    if (n == 0) return null
+    return minOf(fullscreenLayout(n, false, landscape).columns, n) - 1
+}
