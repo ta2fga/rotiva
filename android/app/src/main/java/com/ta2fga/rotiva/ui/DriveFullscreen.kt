@@ -1,0 +1,196 @@
+package com.ta2fga.rotiva.ui
+
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.view.WindowManager
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathFillType
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.addPathNodes
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import com.ta2fga.rotiva.core.DRIVE_CATEGORY
+import com.ta2fga.rotiva.core.DRIVE_GEAR
+import com.ta2fga.rotiva.core.DRIVE_SPEED
+import com.ta2fga.rotiva.core.Item
+import com.ta2fga.rotiva.core.Status
+import com.ta2fga.rotiva.core.fitValueSize
+import com.ta2fga.rotiva.core.fmtElapsed
+import com.ta2fga.rotiva.core.fullscreenLayout
+import com.ta2fga.rotiva.core.statusOf
+import com.ta2fga.rotiva.data.SpeedUnit
+import com.ta2fga.rotiva.data.TempUnit
+import com.ta2fga.rotiva.service.TripUi
+
+// Material "fullscreen" / "fullscreen_exit" simgeleri (material-icons-core'da yok; extended bağımlılığı gereksiz).
+private fun icon(name: String, path: String) = ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f)
+    .addPath(addPathNodes(path), fill = SolidColor(Color.Black), pathFillType = PathFillType.NonZero).build()
+
+val FullscreenIcon: ImageVector by lazy {
+    icon("Fullscreen", "M7,14H5v5h5v-2H7v-3zM5,10h2V7h3V5H5v5zM17,17h-3v2h5v-5h-2v3zM14,5v2h3v3h2V5h-5z")
+}
+val FullscreenExitIcon: ImageVector by lazy {
+    icon("FullscreenExit", "M5,16h3v3h2v-5H5v2zM8,8H5v2h5V5H8v3zM14,19h2v-3h3v-2h-5v5zM16,8V5h-2v5h5V8h-3z")
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+/**
+ * Bu composable ekrandayken durum ve gezinme çubukları gizlenir (kenardan kaydırınca geçici görünür) ve ekran açık
+ * tutulur; ekrandan çıkınca (tam ekrandan çıkış, sayfa değişimi) eski hâline döner.
+ */
+@Composable
+fun ImmersiveMode() {
+    val view = LocalView.current
+    DisposableEffect(view) {
+        val window = view.context.findActivity()?.window
+        val ctrl = window?.let { WindowCompat.getInsetsController(it, view) }
+        ctrl?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        ctrl?.hide(WindowInsetsCompat.Type.systemBars())
+        window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        onDispose {
+            ctrl?.show(WindowInsetsCompat.Type.systemBars())
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+}
+
+/**
+ * Tam ekran sürüş görünümü: yalnızca kutular (boş alanı dolduracak şekilde büyütülmüş), küçük bir kayıt göstergesi ve
+ * yarı saydam çıkış düğmesi. Düzenleme, sensör satırı, sürüş kartı ve başlat/bitir düğmeleri gösterilmez.
+ */
+@Composable
+fun DriveFullscreen(shown: List<Item>, valueOf: (String) -> Double?, gearLabel: String, stale: Set<String>,
+                    su: SpeedUnit, tu: TempUnit, trip: TripUi, onExit: () -> Unit) {
+    val hero = shown.firstOrNull { it.key == DRIVE_SPEED }
+    val others = shown.filter { it.key != DRIVE_SPEED }
+    val gap = 8.dp
+    @Composable
+    fun tile(item: Item, modifier: Modifier) = FullscreenTile(item, valueOf(item.key), su, tu,
+        text = if (item.key == DRIVE_GEAR) gearLabel else null, stale = item.key in stale, modifier = modifier)
+
+    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        BoxWithConstraints(Modifier.fillMaxSize().padding(gap)) {
+            val landscape = maxWidth > maxHeight
+            val lay = fullscreenLayout(others.size, hero != null, landscape)
+            @Composable
+            fun grid(modifier: Modifier) {
+                Column(modifier, verticalArrangement = Arrangement.spacedBy(gap)) {
+                    others.chunked(lay.columns).forEach { row ->
+                        Row(Modifier.fillMaxWidth().weight(1f), horizontalArrangement = Arrangement.spacedBy(gap)) {
+                            row.forEach { tile(it, Modifier.weight(1f).fillMaxHeight()) }
+                        }
+                    }
+                }
+            }
+            when {
+                shown.isEmpty() -> Text("Gösterilecek değer yok. Tam ekrandan çıkıp 'Düzenle' ile değer ekleyin.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.align(Alignment.Center))
+                hero == null -> grid(Modifier.fillMaxSize())
+                others.isEmpty() -> tile(hero, Modifier.fillMaxSize())
+                lay.heroSide -> Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(gap)) {
+                    tile(hero, Modifier.weight(1f).fillMaxHeight())
+                    grid(Modifier.weight(1f).fillMaxHeight())
+                }
+                else -> Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(gap)) {
+                    // hız kutusu: yaklaşık iki satır yüksekliğinde (en çok ızgaranın tamamı kadar)
+                    tile(hero, Modifier.fillMaxWidth().weight(minOf(2f, lay.rows.toFloat()).coerceAtLeast(1f)))
+                    grid(Modifier.fillMaxWidth().weight(lay.rows.toFloat()))
+                }
+            }
+        }
+        // köşede: kayıt göstergesi + çıkış (yarı saydam, küçük)
+        Row(Modifier.align(Alignment.TopEnd).padding(gap + 4.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            val scrim = MaterialTheme.colorScheme.background.copy(alpha = 0.55f)
+            val fg = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f)
+            if (trip.active) {
+                val ex = LocalExtra.current
+                Row(Modifier.background(scrim, RoundedCornerShape(50)).padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(8.dp).background(if (trip.paused) ex.warn else ex.crit, CircleShape))
+                    Spacer(Modifier.size(6.dp))
+                    Text(fmtElapsed(trip.durationS), fontSize = 13.sp, color = fg)
+                }
+            }
+            IconButton(onClick = onExit, modifier = Modifier.size(40.dp).background(scrim, CircleShape)) {
+                Icon(FullscreenExitIcon, "Tam ekrandan çık", tint = fg)
+            }
+        }
+    }
+}
+
+/** Tam ekran kutusu: ad üstte, değer kalan alanı dolduracak boyda ortada. */
+@Composable
+fun FullscreenTile(item: Item, v: Double?, su: SpeedUnit, tu: TempUnit, modifier: Modifier = Modifier,
+                   text: String? = null, stale: Boolean = false) {
+    val ex = LocalExtra.current
+    val (num, unit) = formatValue(item, v, su, tu)
+    val txt = text ?: num
+    val st = statusOf(item, v)
+    val neutral = item.category == DRIVE_CATEGORY && (st == Status.OK || st == Status.NONE)
+    val col = (if (neutral) MaterialTheme.colorScheme.onSurface else statusColor(st)).let { if (stale) it.copy(alpha = 0.45f) else it }
+    Card(modifier, shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = ex.card),
+        border = BorderStroke(ex.borderWidth.dp, ex.border)) {
+        Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
+            Text(item.name, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+            BoxWithConstraints(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                val density = LocalDensity.current
+                // birim, değerin ~%30'u boyunda: genişlik hesabında yaklaşık yarım karakter sayılır
+                val chars = txt.length + if (unit.isEmpty()) 0f else unit.length * 0.3f + 0.3f
+                val sizeDp = fitValueSize(maxWidth.value, maxHeight.value, chars)
+                val valueSize = with(density) { sizeDp.dp.toSp() }
+                val unitSize = with(density) { (sizeDp * 0.3f).coerceAtLeast(12f).dp.toSp() }
+                Row(verticalAlignment = Alignment.Bottom) {
+                    Text(txt, fontSize = valueSize, lineHeight = valueSize, fontWeight = FontWeight.Bold, color = col, maxLines = 1, softWrap = false)
+                    if (unit.isNotEmpty()) unitText(unit, unitSize, (sizeDp / 8).dp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RowScope.unitText(unit: String, size: androidx.compose.ui.unit.TextUnit, bottom: androidx.compose.ui.unit.Dp) {
+    Spacer(Modifier.size(6.dp))
+    Text(unit, fontSize = size, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, softWrap = false,
+        modifier = Modifier.padding(bottom = bottom))
+}

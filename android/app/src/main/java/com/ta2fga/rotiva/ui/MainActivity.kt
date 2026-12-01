@@ -171,6 +171,7 @@ fun Root(locationOk: Boolean) {
     }
     var page by rememberSaveable { mutableIntStateOf(0) }
     var reportId by rememberSaveable { mutableStateOf<String?>(null) }
+    var fullscreen by rememberSaveable { mutableStateOf(false) }   // Sürüş sayfasında tam ekran (döndürmede korunur)
     var showConnect by remember { mutableStateOf(false) }
     val snack = remember { SnackbarHostState() }
     val msg by Engine.message.collectAsStateWithLifecycle()
@@ -188,6 +189,7 @@ fun Root(locationOk: Boolean) {
         }
     }
     LaunchedEffect(msg) { msg?.let { snack.showSnackbar(it); Engine.message.value = null } }
+    LaunchedEffect(page) { if (page != 3) fullscreen = false }      // sürüş sayfasından çıkınca tam ekran kapanır
     LaunchedEffect(finished) { finished?.let { reportId = it; page = 4; Engine.finishedTripId.value = null } }
 
     val rid = reportId
@@ -197,12 +199,13 @@ fun Root(locationOk: Boolean) {
         return
     }
 
+    val fs = fullscreen && page == 3
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(snack) },
-        topBar = { TopStatus(conn.mode, conn.state, conn.detail, conn.obdOk, conn.gpsOk) { showConnect = true } },
+        topBar = { if (!fs) TopStatus(conn.mode, conn.state, conn.detail, conn.obdOk, conn.gpsOk) { showConnect = true } },
         bottomBar = {
-            NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+            if (!fs) NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
                 items.forEachIndexed { i, it ->
                     NavigationBarItem(selected = page == i, onClick = { page = i },
                         icon = { Icon(it.icon, it.label) }, label = { Text(it.label, fontSize = 10.sp, maxLines = 1) })
@@ -215,7 +218,7 @@ fun Root(locationOk: Boolean) {
                 0 -> PagePanom()
                 1 -> PageValues()
                 2 -> PageDtc()
-                3 -> PageDrive(onOpenConnect = { showConnect = true })
+                3 -> PageDrive(onOpenConnect = { showConnect = true }, fullscreen = fs, onFullscreen = { fullscreen = it })
                 4 -> PageHistory(onOpen = { reportId = it })
                 else -> PageSettings()
             }

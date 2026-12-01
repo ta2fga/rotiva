@@ -68,3 +68,43 @@ fun moveTile(tiles: List<String>, key: String, delta: Int): List<String> {
 
 /** Sürüş ekranı kataloğu: önce sürüşe özgü değerler, sonra Panom kataloğu (anahtar çakışırsa ilk kazanır). */
 fun driveCatalog(panom: List<Item>): List<Item> = (DRIVE_ITEMS + panom).distinctBy { it.key }
+
+/**
+ * Tam ekran sürüş düzeni. [heroSide]: hız kutusu yatayda solda (yoksa dikeyde üstte, tam genişlik);
+ * [columns]/[rows]: diğer kutuların ızgarası ([rows] = 0 → hız dışında kutu yok).
+ */
+data class FullscreenLayout(val heroSide: Boolean, val columns: Int, val rows: Int)
+
+/**
+ * Tam ekranda hız dışındaki [others] kutunun kaç sütuna dizileceği. Yatayda boş alan genişlikte olduğundan daha çok
+ * sütun kullanılır; hız kutusu varsa yatayda sol yarıyı kaplar ve kalan kutular sağ tarafta dizilir.
+ */
+fun fullscreenLayout(others: Int, hasHero: Boolean, landscape: Boolean): FullscreenLayout {
+    val n = others.coerceAtLeast(0)
+    val cols = when {
+        n == 0 -> 1
+        !landscape -> when { n <= 3 -> 1; n <= 8 -> 2; else -> 3 }
+        hasHero -> when { n <= 2 -> 1; n <= 6 -> 2; else -> 3 }
+        else -> when { n <= 4 -> n; n <= 8 -> (n + 1) / 2; else -> 4 }
+    }
+    val rows = if (n == 0) 0 else (n + cols - 1) / cols
+    return FullscreenLayout(heroSide = landscape && hasHero && n > 0, columns = cols, rows = rows)
+}
+
+/**
+ * Tam ekran kutusunda değer yazısının boyu (dp): kutunun yüksekliğine ve [chars] karakterlik metnin genişliğe
+ * sığmasına göre; [min]..[max] aralığına sıkıştırılır. Rakam genişliği ≈ 0,62 × yazı boyu varsayılır.
+ */
+fun fitValueSize(widthDp: Float, heightDp: Float, chars: Float, min: Float = 18f, max: Float = 200f): Float {
+    if (widthDp <= 0f || heightDp <= 0f) return min
+    val byHeight = heightDp * 0.8f
+    val byWidth = widthDp / (chars.coerceAtLeast(1f) * 0.62f)
+    return minOf(byHeight, byWidth).coerceIn(min, max)
+}
+
+/** Kayıt süresi: "m:ss" ya da bir saati aşınca "s:mm:ss". */
+fun fmtElapsed(seconds: Double): String {
+    val t = seconds.toLong().coerceAtLeast(0)
+    val h = t / 3600; val m = (t % 3600) / 60; val s = t % 60
+    return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
+}

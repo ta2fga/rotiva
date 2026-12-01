@@ -1,6 +1,7 @@
 package com.ta2fga.rotiva.ui
 
 import android.content.Context
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -35,6 +36,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -283,7 +285,7 @@ fun PageDtc() {
 
 // ---------------------------------------------------------------------------------------------- Sürüş
 @Composable
-fun PageDrive(onOpenConnect: () -> Unit) {
+fun PageDrive(onOpenConnect: () -> Unit, fullscreen: Boolean = false, onFullscreen: (Boolean) -> Unit = {}) {
     val live by Engine.live.collectAsStateWithLifecycle()
     val trip by Engine.trip.collectAsStateWithLifecycle()
     val conn by Engine.conn.collectAsStateWithLifecycle()
@@ -306,6 +308,16 @@ fun PageDrive(onOpenConnect: () -> Unit) {
     DisposableEffect(Unit) { view.keepScreenOn = true; onDispose { view.keepScreenOn = false } }
     val ex = LocalExtra.current
 
+    if (fullscreen) {
+        // Tam ekran: yalnızca sürüş bilgileri; geri hareketi uygulamadan/sayfadan değil tam ekrandan çıkar.
+        // Düzenleme kapalıdır; süren kayıt etkilenmez (Engine'de devam eder).
+        LaunchedEffect(Unit) { editing = false; picking = false; confirm = false }
+        BackHandler { onFullscreen(false) }
+        ImmersiveMode()
+        DriveFullscreen(shown, ::valueOf, live.gearLabel, stale, su, tu, trip, onExit = { onFullscreen(false) })
+        return
+    }
+
     Column(Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End), verticalAlignment = Alignment.CenterVertically) {
             if (editing) {
@@ -314,6 +326,7 @@ fun PageDrive(onOpenConnect: () -> Unit) {
                 Button(onClick = { editing = false }) { Text("Bitti") }
             } else {
                 TextButton(onClick = { editing = true }) { Icon(Icons.Filled.Edit, null); Spacer(Modifier.size(6.dp)); Text("Düzenle") }
+                FilledTonalButton(onClick = { onFullscreen(true) }) { Icon(FullscreenIcon, null); Spacer(Modifier.size(6.dp)); Text("Tam ekran") }
             }
         }
         if (shown.isEmpty()) Text("Sürüş ekranına değer eklemek için 'Düzenle' > 'Değer seç'e dokunun.", color = MaterialTheme.colorScheme.onSurfaceVariant)
