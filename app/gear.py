@@ -26,9 +26,10 @@ Boşta / debriyaj (NEUTRAL) hemen (tek örnekle, histerezissiz) yayınlanır; vi
    yatkın değil; boşta kayarken hız düştükçe oran 5 -> 4 -> 3 merkezlerinden geçer), ya da pencerede hız değişirken devir
    sabit, ya da boştayken hız düşmeye devam ediyor.
 Belirsizlikte (rölantide hız ve devir sabit) mevcut durum korunur: viteste giderken "N" ancak yukarıdaki olumlu kanıtla
-verilir; boştan rölanti bandında yüksek vitese dönüş de olumlu kanıt ister: devir hızı izliyor (birlikte artıyor; ya da
-devir rölantinin belirgin üstünde sabit/sönmüyor; ya da bantta başlayan aday >= 1 sn oranı kararlı, devir hızla birlikte
-değişti). Kanıt beklenirken aday birikmeye devam eder (kanıt gelince yeniden başlamaz). Boştan dönüşte devir ve hız aday
+verilir; boştan rölanti bandında yüksek vitese dönüş de olumlu kanıt ister: devir hızı izliyor, yani devir ve hız oranı
+kararlı biçimde birlikte artıyor (pencerede ya da adayın en düşük devirli örneğinden beri). Devir ve hızın sabit kalması
+ya da birlikte düşmesi kanıt değildir: boşta klima/soğuk motor rölantiyi yükseltir, frenlerken devir rölantiye söner.
+Kanıt beklenirken aday birikmeye devam eder (kanıt gelince yeniden başlamaz). Boştan dönüşte devir ve hız aday
 boyunca birlikte arttıysa süre (hold_s) beklenmez; adayın ilk örneği debriyaj kayarken alındıysa (rölanti bandı dışında)
 aday sıfırdan değil önceki örnekten yeniden başlar.
 Rölanti devri, dururken ölçülen devirlerin medyanıyla izlenir (kayda yazılmaz; varsayılan idle_rpm; soğuk motor için
@@ -104,9 +105,8 @@ CFG = dict(
     coast_dv=2.0, coast_rel=0.06,       # pencerede hız en az bu kadar (km/s) değişmeli, oran (log) en az bu kadar
     track_dv=1.0, track_rpm=40.0, track_tol=0.03,   # rölantide vites: pencerede hız ve devir birlikte bu kadar artmalı
     track_margin=60.0,    # ... ve devir rölantinin en az bu kadar üstünde olmalı (boşta rölanti gürültüsü vites sanılmasın)
-    track_span_s=1.0, span_margin=60.0,   # ya da aday bu kadar süredir oranı kararlı, devir hızla birlikte (düşerek de)
-                                          # değişti ve rölantinin bu kadar üstünde
-    steady_margin=100.0, steady_drop=30.0,   # ya da hız/devir sabitken devir rölanti + bu kadar üstünde ve en çok bu kadar düşmüş
+    rise_min_s=0.5, rise_margin=60.0,   # ya da adayın en düşük devirli örneğinden (en az bu kadar önce) beri hız ve devir
+                                        # birlikte arttı (oran kararlı) ve devir rölantinin bu kadar üstünde
     # öğrenme
     window_s=1.5, min_learn_rpm=1100, min_learn_speed=8.0,
     max_dspeed=8.0, max_drpm=1000, max_spread=0.03,  # hizalı örneklerde ivmelenme de öğretir; ölçüt oran dağılımı
@@ -273,6 +273,7 @@ class GearEstimator:
         self._cand_rpm0 = 0.0                 # ... devir ve hız
         self._cand_v0 = 0.0
         self._cand_last = (0.0, 0.0, 0.0, 0.0)   # adayın son örneği (t, log oran, devir, hız)
+        self._cand_lo = (0.0, 0.0, 0.0, 0.0)     # adayın en düşük devirli örneği (t, log oran, devir, hız)
         self._track = None                    # rölanti bandında devri hızla birlikte artan (izleyen) aday vites
         self._idle_cand = None                # rölanti bandında kanıtsız (boşta yayınlanan) ama birikmeye devam eden aday
         self._last_consistent = -1e9
@@ -458,16 +459,15 @@ class GearEstimator:
 
     def _idle_track(self, t: float, rpm: float, speed: float, raw: int, tr) -> bool:
         """Rölanti bandında raw vitesinin takılı olduğuna kanıt: devir hızı izliyor (boşta devir rölantide sabit kalır ya da
-        rölantiye söner, hızı izlemez)."""
+        rölantiye söner, hızı izlemez). Yalnızca birlikte artış kanıttır: sabit (klima/soğuk motorda yüksek rölanti) ya da
+        birlikte düşen (frenlerken sönen) devir boşta da görülür."""
         c, idle = self.cfg, self.idle_rpm
         lr = math.log(speed / (rpm / 1000.0))
-        # aday rölanti bandında başladı, uzun süredir oranı kararlı ve devir hızla aynı yönde, orantılı değişti (birlikte
-        # artıyor ya da düşüyor). Bandın üstünde başlayan aday sayılmaz: boşta devir sönerken frenle oran kararlı görünebilir.
-        if (raw == self._cand and t - self._cand_t0 >= c["track_span_s"] and rpm >= idle + c["span_margin"]
-                and self._at_idle(self._cand_rpm0)
-                and abs(speed - self._cand_v0) >= c["track_dv"] and abs(rpm - self._cand_rpm0) >= c["track_rpm"]
-                and (speed > self._cand_v0) == (rpm > self._cand_rpm0)
-                and abs(lr - self._cand_r) <= c["track_tol"] + 1.0 / speed):
+        # adayın en düşük devirli örneğinden beri hız ve devir oranı kararlı biçimde birlikte arttı (yavaş artış: pencereden uzun)
+        lt, llr, lrpm, lv = self._cand_lo
+        if (raw == self._cand and rpm >= idle + c["rise_margin"] and t - lt >= c["rise_min_s"]
+                and speed - lv >= c["track_dv"] and rpm - lrpm >= c["track_rpm"]
+                and abs(lr - llr) <= c["track_tol"] + 1.0 / speed):
             return True
         if rpm < idle + c["track_margin"]:
             return False
@@ -477,17 +477,11 @@ class GearEstimator:
         return any(self._tracks(t, rpm, speed, p) for p in self._recent)
 
     def _tracks(self, t: float, rpm: float, speed: float, p) -> bool:
-        """p (önceki hizalı çift) -> şimdi: devir hızı izliyor. Hız ve devir birlikte yükseliyor ya da ikisi de sabitken
-        devir rölantinin belirgin üstünde ve sönmüyor (boşta devir rölantiye iner)."""
+        """p (önceki hizalı çift) -> şimdi: devir hızı izliyor (hız ve devir oranı kararlı biçimde birlikte yükseliyor)."""
         c = self.cfg
-        if not (c["coast_min_s"] <= t - p[0] <= c["coast_win_s"] and p[1] >= c["min_rpm"] and p[2] > 0):
-            return False
-        if abs(math.log(speed / p[2]) - math.log(rpm / p[1])) > c["track_tol"] + 1.0 / speed:
-            return False
-        if speed - p[2] >= c["track_dv"] and rpm - p[1] >= c["track_rpm"]:
-            return True
-        return (rpm >= self.idle_rpm + c["steady_margin"] and p[1] >= self.idle_rpm + c["steady_margin"]
-                and rpm - p[1] >= -c["steady_drop"])
+        return (c["coast_min_s"] <= t - p[0] <= c["coast_win_s"] and p[1] >= c["min_rpm"] and p[2] > 0
+                and speed - p[2] >= c["track_dv"] and rpm - p[1] >= c["track_rpm"]
+                and abs(math.log(speed / p[2]) - math.log(rpm / p[1])) <= c["track_tol"] + 1.0 / speed)
 
     def _jump(self, dt: float, rp: float, rpm: float, vp: float, v: float) -> bool:
         """dt sürede devir rp -> rpm hızla düşerken hız vp -> v aynı oranda düşmedi (oran sıçradı): debriyaj."""
@@ -765,7 +759,11 @@ class GearEstimator:
             # değil: boşta kayarken oran yavaşça kayar, aday onu adım adım izlememeli
             lt, llr, lrpm, lv = self._cand_last
             self._cand_n, self._cand_t0, self._cand_r, self._cand_rpm0, self._cand_v0 = 2, lt, llr, lrpm, lv
+            self._cand_lo = self._cand_last
         else:
             self._cand, self._cand_n, self._cand_t0, self._cand_r = g, 1, t, lr
             self._cand_rpm0, self._cand_v0 = rpm, speed
+            self._cand_lo = (t, lr, rpm, speed)
+        if rpm < self._cand_lo[2]:
+            self._cand_lo = (t, lr, rpm, speed)
         self._cand_last = (t, lr, rpm, speed)

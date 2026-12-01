@@ -562,22 +562,68 @@ class GearTest {
         assertTrue(seen.toString(), seen.drop(5).none { it != null && it >= 1 })
     }
 
-    /** 2 -> 3 geçişi rölanti bandına (rölanti + ~130) iniyor, sonra 3. viteste sabit ve yavaşça rölanti + 70'e inerek gidiş:
-     *  geçişteki kısa N'den sonra 3. vites ~1 sn içinde gösterilir ve hep korunur (belirsizlikte vites tutulur). */
+    /** 2 -> 3 geçişi rölanti bandına (rölanti + ~70) iniyor, sonra 3. viteste hafif gazla yavaşça hızlanma (pencere kuralına
+     *  göre yavaş: 0,7 km/s/sn), sabit gidiş ve yavaşça rölanti + 70'e inerek gidiş: geçişteki kısa N'den sonra devir hızla
+     *  birlikte artınca (adayın en düşük devirli örneğinden beri) 3. vites gösterilir ve hep korunur (belirsizlikte vites
+     *  tutulur). Gazsız sabit gidiş tek başına kanıt değildir (boşta klimalı rölanti de öyle görünür). */
     @Test fun slowThirdNearIdleIsKeptNotNeutral() {
         for (ratios in listOf(X125, BE4)) {
-            val v3 = ratios[2] * (IDLE + 130) / 1000
+            val v3 = ratios[2] * (IDLE + 70) / 1000
             for (seed in 1L..3L) {
                 val ph = upto(ratios, 1, ratios[0] * 2.0) + listOf(Ph("shift", 2.0, 0.4), Ph("acc", 2.0, v3 + 0.6, 1.0),
-                    Ph("shift", 3.0, 0.4), Ph("cruise", 2.0), Ph("egdec", ratios[2] * (IDLE + 70) / 1000, 0.15), Ph("cruise", 8.0))
+                    Ph("shift", 3.0, 0.4), Ph("acc", 3.0, v3 + 2.5, 0.2), Ph("cruise", 2.0),
+                    Ph("egdec", ratios[2] * (IDLE + 70) / 1000, 0.15), Ph("cruise", 8.0))
                 val c = Car(ratios, ph)
                 val g = learnedEst(ratios)
                 val pub = poll(c, g, seed)
                 val t3 = c.ev["shift"]!! + 0.6                 // debriyaj bırakıldı (0,4 + 0,2 sn)
-                val seg = pub.filter { it.t >= t3 + 1.2 }.map { it.s }
+                val seg = pub.filter { it.t >= t3 + 4.0 }.map { it.s }
                 assertTrue("$seed ${seg.toSet()}", seg.isNotEmpty() && seg.all { it == 3 })
                 assertTrue((2 to 3) in g.shifts.map { it.fromGear to it.toGear })
             }
+        }
+    }
+
+    /** Boştan 3. vitese: adayın ilk örneği debriyaj kayarken (devir sonrakilerden yüksek), sonra devir ve hız yavaşça
+     *  (pencere kuralının eşiğinin altında) birlikte artıyor: adayın en düşük devirli örneğinden beri artış vites kanıtıdır. */
+    @Test fun slowRiseFromLowestCandidateSampleIsGear() {
+        val g = learnedEst(BE4)
+        for (i in 0 until 10) g.update(i * 0.3, 830.0, 0.0)  // duruş: rölanti 830 öğrenilir, N
+        var t = 6.0
+        g.update(t, 935.0, 21.0)                              // kavrama kayarken ilk örnek
+        assertEquals(NEUTRAL, g.stateAt(t))
+        val shown = ArrayList<Pair<Double, Int?>>()
+        for (k in 0 until 12) {
+            val rpm = 878.0 + 8.0 * k
+            t += 0.3
+            g.update(t, rpm, Math.round(rpm * BE4[2] / 1000).toDouble())
+            shown.add(rpm to g.stateAt(t))
+        }
+        assertEquals("$shown", setOf<Int?>(NEUTRAL), shown.filter { it.first < 918 }.map { it.second }.toSet())
+        assertEquals("$shown", setOf<Int?>(3), shown.filter { it.first >= 918 }.map { it.second }.toSet())
+    }
+
+    /** Boşa alıp kırmızıya kayarken klima/elektrik yükü rölantiyi +110 d/dk yükseltiyor (öğrenilen rölanti 830): hız hafif
+     *  düşerken devir rölanti + 110'da sabit. Oran 5./4./3. merkezlerinden geçse de sahte vites ve geçiş yok (sabit yüksek
+     *  rölanti vites kanıtı değildir). */
+    @Test fun coastWithRaisedIdleNoFakeGears() {
+        for (ratios in listOf(X125, BE4)) for (seed in 1L..3L) {
+            val c = Car(ratios, upto(ratios, 4, ratios[3] * 1.6) + listOf(Ph("cruise", 3.0), Ph("neutral", ratios[2] * 0.85, 0.12),
+                Ph("neutral", 0.0, 1.5), Ph("stop", 2.0)))
+            val td = c.marks.first { it.first == "neutral" }.second
+            val ts = c.ev["stopped"]!!
+            for (i in c.tl.indices) {
+                val (t, rpm, v) = c.tl[i]
+                if (t >= td && t < ts) c.tl[i] = Triple(t, rpm + 110.0 * (1 - Math.exp(-(t - td) / 0.3)), v)
+            }
+            val g = learnedEst(ratios)
+            val pub = poll(c, g, seed)
+            val msg = "${ratios[0]} $seed"
+            assertTrue(msg, pub.filter { it.t >= td - 1.0 && it.t < td }.all { it.s == 4 })
+            val tn = pub.first { it.t >= td && it.s == NEUTRAL }.t
+            assertTrue("$msg ${tn - td}", tn - td <= 0.6)
+            assertEquals(msg, setOf<Int?>(NEUTRAL), pub.filter { it.t >= tn && it.t <= ts + 1.0 }.map { it.s }.toSet())
+            assertEquals(msg, emptyList<Shift>(), g.shifts.filter { it.t >= td })
         }
     }
 
