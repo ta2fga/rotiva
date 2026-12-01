@@ -42,6 +42,13 @@ fun decodeTiles(raw: String?, known: Set<String>? = null, default: List<String> 
     return raw.split(",").map { it.trim() }.filter { it.isNotEmpty() && (known == null || it in known) }.distinct()
 }
 
+/**
+ * Düzenleme işlemini ([toggleTile]/[moveTile]/[removeTile]) yalnızca [known] anahtarlar üzerinde uygular: kayıtta kalmış
+ * bilinmeyen/bozuk anahtarlar temizlenir; böylece görünür bir kutu görünmeyen bir anahtarla yer değiştirmez.
+ */
+fun editTiles(tiles: List<String>, known: Set<String>, op: (List<String>) -> List<String>): List<String> =
+    op(tiles.filter { it in known }.distinct())
+
 /** Seçiliyse çıkarır, değilse sona ekler. */
 fun toggleTile(tiles: List<String>, key: String): List<String> = if (key in tiles) tiles - key else tiles + key
 

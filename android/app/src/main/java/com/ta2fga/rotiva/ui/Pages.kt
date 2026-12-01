@@ -298,6 +298,8 @@ fun PageDrive(onOpenConnect: () -> Unit) {
     var picking by remember { mutableStateOf(false) }
     val byKey = remember { Engine.driveItems.associateBy { it.key } }
     val shown = tiles.mapNotNull { byKey[it] }                     // bilinmeyen anahtarlar sessizce atlanır
+    // Düzenlemeler her zaman güncel kayıt üzerinden (art arda dokunuşlar kaybolmasın) ve yalnızca bilinen anahtarlarla
+    fun edit(op: (List<String>) -> List<String>) = p.setDriveTiles(editTiles(p.driveTiles.value, byKey.keys, op))
     val dv = driveValues(live, trip)
     fun valueOf(k: String): Double? = if (k in dv) dv[k] else values[k]
     val view = LocalView.current
@@ -322,20 +324,20 @@ fun PageDrive(onOpenConnect: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             gridItems(shown, key = { it.key }, span = { GridItemSpan(if (it.key == DRIVE_SPEED) 2 else 1) }) { item ->
                 val hero = item.key == DRIVE_SPEED
-                val idx = tiles.indexOf(item.key)
+                val idx = shown.indexOf(item)
                 ValueCard(item, valueOf(item.key), su, tu, valueSize = if (hero) 120.sp else size,
                     text = if (item.key == DRIVE_GEAR) live.gearLabel else null,   // 1..n, N (boşta/debriyaj), — (bilinmiyor)
                     neutralOk = item.category == DRIVE_CATEGORY, stale = item.key in stale, centered = hero,
                     footer = if (!editing) null else { {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            IconButton(onClick = { p.setDriveTiles(moveTile(tiles, item.key, -1)) }, enabled = idx > 0) {
-                                Icon(Icons.Filled.KeyboardArrowUp, "Öne al")
+                            IconButton(onClick = { edit { moveTile(it, item.key, -1) } }, enabled = idx > 0) {
+                                Icon(Icons.Filled.KeyboardArrowUp, "${item.name}: öne al")
                             }
-                            IconButton(onClick = { p.setDriveTiles(moveTile(tiles, item.key, 1)) }, enabled = idx < tiles.size - 1) {
-                                Icon(Icons.Filled.KeyboardArrowDown, "Arkaya al")
+                            IconButton(onClick = { edit { moveTile(it, item.key, 1) } }, enabled = idx < shown.size - 1) {
+                                Icon(Icons.Filled.KeyboardArrowDown, "${item.name}: arkaya al")
                             }
-                            IconButton(onClick = { p.setDriveTiles(removeTile(tiles, item.key)) }) {
-                                Icon(Icons.Filled.Close, "Kaldır", tint = ex.crit)
+                            IconButton(onClick = { edit { removeTile(it, item.key) } }) {
+                                Icon(Icons.Filled.Close, "${item.name}: kaldır", tint = ex.crit)
                             }
                         }
                     } })
@@ -381,7 +383,7 @@ fun PageDrive(onOpenConnect: () -> Unit) {
         )
     }
     if (picking) ValuePickerDialog("Sürüş ekranında gösterilecek değerler", Engine.driveItems, tiles,
-        { p.setDriveTiles(toggleTile(tiles, it)) }) { picking = false }
+        { k -> edit { toggleTile(it, k) } }) { picking = false }
 }
 
 // ---------------------------------------------------------------------------------------------- Geçmiş

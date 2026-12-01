@@ -9,6 +9,7 @@ import com.ta2fga.rotiva.core.Status
 import com.ta2fga.rotiva.core.buildCatalog
 import com.ta2fga.rotiva.core.decodeTiles
 import com.ta2fga.rotiva.core.driveCatalog
+import com.ta2fga.rotiva.core.editTiles
 import com.ta2fga.rotiva.core.encodeTiles
 import com.ta2fga.rotiva.core.moveTile
 import com.ta2fga.rotiva.core.removeTile
@@ -54,6 +55,15 @@ class DriveTilesTest {
         assertEquals(listOf("a", "c"), toggleTile(a, "b"))
         assertEquals(listOf("b"), removeTile(listOf("a", "b"), "a"))
         assertEquals(listOf("a", "b"), removeTile(listOf("a", "b"), "x"))
+    }
+
+    @Test fun editIgnoresUnknownStoredKeys() {
+        // Kayıtta eski sürümden kalmış bilinmeyen anahtar: son görünür kutu "arkaya al" ile görünmez anahtarla yer değiştirmemeli
+        val stored = decodeTiles("drv_speed,eski_anahtar,drv_rpm,psa_yok")
+        assertEquals(listOf("drv_rpm", "drv_speed"), editTiles(stored, known) { moveTile(it, "drv_speed", 1) })
+        assertEquals(listOf("drv_speed", "drv_rpm"), editTiles(stored, known) { moveTile(it, "drv_rpm", 1) })
+        assertEquals(listOf("drv_speed", "drv_rpm", "coolant"), editTiles(stored, known) { toggleTile(it, "coolant") })
+        assertEquals(listOf("drv_speed"), editTiles(stored, known) { removeTile(it, "drv_rpm") })
     }
 
     @Test fun moveUpDownAndBounds() {
