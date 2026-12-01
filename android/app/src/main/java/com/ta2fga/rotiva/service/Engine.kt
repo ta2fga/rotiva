@@ -41,6 +41,18 @@ data class TripUi(
 )
 
 /**
+ * Sürüş ekranına özgü kutucukların ([DRIVE_ITEMS]) değerleri; sürüş yokken sürüş değerleri null ("—").
+ * Vites sayısaldır (metni [Live.gearLabel] verir).
+ */
+fun driveValues(l: Live, t: TripUi): Map<String, Double?> = mapOf(
+    DRIVE_SPEED to l.speed, "drv_rpm" to l.rpm, DRIVE_GEAR to l.gear?.toDouble(), "drv_alt" to l.alt,
+    "drv_grade" to l.grade, "drv_glong" to l.gLong, "drv_glat" to l.gLat,
+    "trip_dist" to (if (t.active) t.distanceKm else null),
+    "trip_time" to (if (t.active) Math.floor(t.durationS / 60) else null),
+    "trip_score" to (if (t.active) t.score?.toDouble() else null),
+)
+
+/**
  * Uygulama motoru (süreç tekili): kaynaklar (OBD/Demo/Telefon) + sensörler + kayıt. Ön plan servisi
  * ([RecordingService]) süreci canlı tutar; ekran kapalıyken de kayıt sürer.
  */
@@ -65,7 +77,9 @@ object Engine {
     val finishedTripId = MutableStateFlow<String?>(null)
     val unfinished = MutableStateFlow<TripRecorder.Unfinished?>(null)
     val catalog: List<Item> by lazy { buildCatalog(null) + PHONE_ITEMS }
-    /** UI'nin görmek istediği anahtarlar (Panom + görünür liste). */
+    /** Sürüş ekranında seçilebilecek değerler: sürüşe özgü + Panom kataloğu. */
+    val driveItems: List<Item> by lazy { driveCatalog(catalog) }
+    /** UI'nin görmek istediği anahtarlar (Panom / Sürüş kutucukları / görünür liste). */
     val wanted = MutableStateFlow<Set<String>>(emptySet())
     val log = ArrayDeque<String>()
 

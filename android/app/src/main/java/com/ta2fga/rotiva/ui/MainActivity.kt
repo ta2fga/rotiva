@@ -179,7 +179,14 @@ fun Root(locationOk: Boolean) {
     val conn by Engine.conn.collectAsStateWithLifecycle()
 
     val dash by Engine.prefs.dashboard.collectAsStateWithLifecycle()
-    LaunchedEffect(page, dash) { Engine.wanted.value = if (page == 1) Engine.catalog.map { it.key }.toSet() else dash.toSet() }
+    val driveTiles by Engine.prefs.driveTiles.collectAsStateWithLifecycle()
+    LaunchedEffect(page, dash, driveTiles) {
+        Engine.wanted.value = when (page) {
+            1 -> Engine.catalog.map { it.key }.toSet()
+            3 -> driveTiles.toSet()          // sürüşe özgü anahtarlar okuma planında yok sayılır
+            else -> dash.toSet()
+        }
+    }
     LaunchedEffect(msg) { msg?.let { snack.showSnackbar(it); Engine.message.value = null } }
     LaunchedEffect(finished) { finished?.let { reportId = it; page = 4; Engine.finishedTripId.value = null } }
 

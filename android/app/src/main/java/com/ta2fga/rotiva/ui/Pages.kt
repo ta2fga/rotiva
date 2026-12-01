@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
@@ -23,6 +25,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.AlertDialog
@@ -53,6 +59,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -61,25 +68,79 @@ import com.ta2fga.rotiva.data.SpeedUnit
 import com.ta2fga.rotiva.data.TempUnit
 import com.ta2fga.rotiva.service.Engine
 import com.ta2fga.rotiva.service.Mode
+import com.ta2fga.rotiva.service.driveValues
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 val ALL_CATEGORIES = CATEGORIES + "Telefon"
 
 // ---------------------------------------------------------------------------------------------- Panom
+/**
+ * Değer kutusu (Panom ve Sürüş ekranı). [text] verilirse sayı yerine gösterilir (ör. vites etiketi).
+ * [neutralOk]: normal aralıktaki değer yeşil yerine düz yazı rengiyle (sürüş ekranındaki sabit kutular gibi).
+ * [footer]: kutunun altına eklenen içerik (ör. düzenleme düğmeleri).
+ */
 @Composable
-fun ValueCard(item: Item, v: Double?, su: SpeedUnit, tu: TempUnit, big: Boolean = true, stale: Boolean = false,
-              onClick: (() -> Unit)? = null) {
-    val (txt, unit) = formatValue(item, v, su, tu)
-    val col = statusColor(statusOf(item, v)).let { if (stale) it.copy(alpha = 0.45f) else it }   // gecikmiş: soluk
-    AppCard(Modifier.fillMaxWidth().then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)) {
+fun ValueCard(item: Item, v: Double?, su: SpeedUnit, tu: TempUnit, modifier: Modifier = Modifier,
+              valueSize: TextUnit = 40.sp, text: String? = null, neutralOk: Boolean = false, stale: Boolean = false,
+              centered: Boolean = false, onClick: (() -> Unit)? = null,
+              footer: (@Composable ColumnScope.() -> Unit)? = null) {
+    val (num, unit) = formatValue(item, v, su, tu)
+    val txt = text ?: num
+    val st = statusOf(item, v)
+    val col = (if (neutralOk && (st == Status.OK || st == Status.NONE)) MaterialTheme.colorScheme.onSurface else statusColor(st))
+        .let { if (stale) it.copy(alpha = 0.45f) else it }   // gecikmiş: soluk
+    AppCard(modifier.fillMaxWidth().then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)) {
         Text(item.name, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-        Row(verticalAlignment = Alignment.Bottom) {
-            Text(txt, fontSize = if (big) 40.sp else 28.sp, fontWeight = FontWeight.Bold, color = col)
-            Spacer(Modifier.size(6.dp))
-            Text(unit, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(bottom = 6.dp))
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = if (centered) Arrangement.Center else Arrangement.Start) {
+            Text(txt, fontSize = valueSize, lineHeight = valueSize, fontWeight = FontWeight.Bold, color = col, maxLines = 1)
+            if (unit.isNotEmpty()) {
+                Spacer(Modifier.size(6.dp))
+                Text(unit, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = if (valueSize.value >= 80) 24.sp else TextUnit.Unspecified,
+                    modifier = Modifier.padding(bottom = (valueSize.value / 7).dp))
+            }
         }
+        footer?.invoke(this)
     }
+}
+
+/** Aranabilir değer seçici (Panom ve Sürüş ekranı ortak): kategoriye göre gruplu, onay kutulu. */
+@Composable
+fun ValuePickerDialog(title: String, items: List<Item>, selected: List<String>, onToggle: (String) -> Unit, onDismiss: () -> Unit) {
+    var q by remember { mutableStateOf("") }
+    val shown = remember(q, items) {
+        items.filter { q.isBlank() || it.name.contains(q, true) || it.category.contains(q, true) || it.key.contains(q, true) }
+    }
+    val cats = remember(items) { items.map { it.category }.distinct() }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            Column {
+                OutlinedTextField(q, { q = it }, Modifier.fillMaxWidth().padding(bottom = 6.dp), singleLine = true,
+                    placeholder = { Text("Ara...") }, leadingIcon = { Icon(Icons.Filled.Search, null) })
+                LazyColumn {
+                    cats.forEach { cat ->
+                        val list = shown.filter { it.category == cat }
+                        if (list.isNotEmpty()) {
+                            item(key = "h_$cat") {
+                                Text(cat, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(top = 8.dp))
+                            }
+                            items(list, key = { it.key }) { it2 ->
+                                Row(Modifier.fillMaxWidth().clickable { onToggle(it2.key) }, verticalAlignment = Alignment.CenterVertically) {
+                                    Checkbox(checked = it2.key in selected, onCheckedChange = { onToggle(it2.key) })
+                                    Text(it2.name)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Tamam") } },
+    )
 }
 
 @Composable
@@ -102,23 +163,7 @@ fun PagePanom() {
             gridItems(dash.mapNotNull { byKey[it] }, key = { it.key }) { it2 -> ValueCard(it2, values[it2.key], su, tu, stale = it2.key in stale) }
         }
     }
-    if (picking) {
-        AlertDialog(
-            onDismissRequest = { picking = false },
-            title = { Text("Panoda gösterilecek değerler") },
-            text = {
-                LazyColumn {
-                    items(Engine.catalog) { it2 ->
-                        Row(Modifier.fillMaxWidth().clickable { p.togglePin(it2.key) }, verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(checked = it2.key in dash, onCheckedChange = { p.togglePin(it2.key) })
-                            Column { Text(it2.name); Text(it2.category, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                        }
-                    }
-                }
-            },
-            confirmButton = { TextButton(onClick = { picking = false }) { Text("Tamam") } },
-        )
-    }
+    if (picking) ValuePickerDialog("Panoda gösterilecek değerler", Engine.catalog, dash, { p.togglePin(it) }) { picking = false }
 }
 
 // ---------------------------------------------------------------------------------------------- Tüm Değerler
@@ -242,31 +287,59 @@ fun PageDrive(onOpenConnect: () -> Unit) {
     val live by Engine.live.collectAsStateWithLifecycle()
     val trip by Engine.trip.collectAsStateWithLifecycle()
     val conn by Engine.conn.collectAsStateWithLifecycle()
-    val su by Engine.prefs.speedUnit.collectAsStateWithLifecycle()
+    val p = Engine.prefs
+    val su by p.speedUnit.collectAsStateWithLifecycle()
+    val tu by p.tempUnit.collectAsStateWithLifecycle()
+    val tiles by p.driveTiles.collectAsStateWithLifecycle()
+    val values by Engine.values.collectAsStateWithLifecycle()
+    val stale by Engine.stale.collectAsStateWithLifecycle()
     var confirm by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf(false) }
+    var picking by remember { mutableStateOf(false) }
+    val byKey = remember { Engine.driveItems.associateBy { it.key } }
+    val shown = tiles.mapNotNull { byKey[it] }                     // bilinmeyen anahtarlar sessizce atlanır
+    val dv = driveValues(live, trip)
+    fun valueOf(k: String): Double? = if (k in dv) dv[k] else values[k]
     val view = LocalView.current
     DisposableEffect(Unit) { view.keepScreenOn = true; onDispose { view.keepScreenOn = false } }
     val ex = LocalExtra.current
 
     Column(Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        // büyük hız
-        AppCard(Modifier.fillMaxWidth()) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.Center) {
-                Text(speedText(live.speed, su), fontSize = 120.sp, fontWeight = FontWeight.Bold, lineHeight = 120.sp)
-                Text(su.label, fontSize = 24.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(start = 8.dp, bottom = 18.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End), verticalAlignment = Alignment.CenterVertically) {
+            if (editing) {
+                TextButton(onClick = { p.setDriveTiles(DEFAULT_DRIVE_TILES) }) { Text("Varsayılan") }
+                OutlinedButton(onClick = { picking = true }) { Text("Değer seç") }
+                Button(onClick = { editing = false }) { Text("Bitti") }
+            } else {
+                TextButton(onClick = { editing = true }) { Icon(Icons.Filled.Edit, null); Spacer(Modifier.size(6.dp)); Text("Düzenle") }
             }
         }
-        RowSpaced {
-            BigStat("Devir", live.rpm?.let { "%d".format(Math.round(it)) } ?: "—", "d/dk", Modifier.weight(1f),
-                if ((live.rpm ?: 0.0) > 3500) ex.crit else MaterialTheme.colorScheme.onSurface)
-            BigStat("Vites", live.gearLabel, "", Modifier.weight(1f))   // 1..n (ayar: vites sayısı), N (boşta/debriyaj), — (bilinmiyor)
-            BigStat("Yükseklik", live.alt?.let { "%d".format(Math.round(it)) } ?: "—", "m", Modifier.weight(1f))
-        }
-        RowSpaced {
-            BigStat("Eğim", live.grade?.let { tr1(it, 1) } ?: "—", "%", Modifier.weight(1f))
-            BigStat("Boyuna", live.gLong?.let { tr1(it, 2) } ?: "—", "g", Modifier.weight(1f))
-            BigStat("Yanal", live.gLat?.let { tr1(it, 2) } ?: "—", "g",
-                Modifier.weight(1f), if (Math.abs(live.gLat ?: 0.0) > 0.35) ex.crit else MaterialTheme.colorScheme.onSurface)
+        if (shown.isEmpty()) Text("Sürüş ekranına değer eklemek için 'Düzenle' > 'Değer seç'e dokunun.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        // kutu sayısı azaldıkça yazı büyür (hız kutusu her zaman tam genişlik ve en büyük)
+        val n = shown.count { it.key != DRIVE_SPEED }
+        val size = when { n <= 2 -> 56.sp; n <= 4 -> 48.sp; n <= 6 -> 40.sp; else -> 34.sp }
+        LazyVerticalGrid(GridCells.Fixed(2), Modifier.fillMaxWidth().weight(1f),
+            verticalArrangement = Arrangement.spacedBy(10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            gridItems(shown, key = { it.key }, span = { GridItemSpan(if (it.key == DRIVE_SPEED) 2 else 1) }) { item ->
+                val hero = item.key == DRIVE_SPEED
+                val idx = tiles.indexOf(item.key)
+                ValueCard(item, valueOf(item.key), su, tu, valueSize = if (hero) 120.sp else size,
+                    text = if (item.key == DRIVE_GEAR) live.gearLabel else null,   // 1..n, N (boşta/debriyaj), — (bilinmiyor)
+                    neutralOk = item.category == DRIVE_CATEGORY, stale = item.key in stale, centered = hero,
+                    footer = if (!editing) null else { {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            IconButton(onClick = { p.setDriveTiles(moveTile(tiles, item.key, -1)) }, enabled = idx > 0) {
+                                Icon(Icons.Filled.KeyboardArrowUp, "Öne al")
+                            }
+                            IconButton(onClick = { p.setDriveTiles(moveTile(tiles, item.key, 1)) }, enabled = idx < tiles.size - 1) {
+                                Icon(Icons.Filled.KeyboardArrowDown, "Arkaya al")
+                            }
+                            IconButton(onClick = { p.setDriveTiles(removeTile(tiles, item.key)) }) {
+                                Icon(Icons.Filled.Close, "Kaldır", tint = ex.crit)
+                            }
+                        }
+                    } })
+            }
         }
         if (conn.mode != Mode.NONE) Text(
             buildString {
@@ -274,7 +347,6 @@ fun PageDrive(onOpenConnect: () -> Unit) {
                 append(" · "); append(if (live.hasBaro) "Barometre var" else "Barometre yok")
                 live.gpsAcc?.let { append(" · GPS ±${it.toInt()} m") }
             }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Box(Modifier.weight(1f))
         AppCard(Modifier.fillMaxWidth()) {
             if (trip.active) {
                 Text(if (trip.paused) "Sürüş duraklatıldı (veri bekleniyor)" else "Sürüş kaydediliyor", fontWeight = FontWeight.SemiBold, color = if (trip.paused) ex.warn else ex.ok)
@@ -308,17 +380,8 @@ fun PageDrive(onOpenConnect: () -> Unit) {
             dismissButton = { TextButton(onClick = { confirm = false }) { Text("Devam et") } },
         )
     }
-}
-
-@Composable
-fun BigStat(label: String, value: String, unit: String, modifier: Modifier = Modifier, color: Color = MaterialTheme.colorScheme.onSurface) {
-    AppCard(modifier) {
-        Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Row(verticalAlignment = Alignment.Bottom) {
-            Text(value, fontSize = 34.sp, fontWeight = FontWeight.Bold, color = color)
-            if (unit.isNotEmpty()) Text(" $unit", color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(bottom = 4.dp))
-        }
-    }
+    if (picking) ValuePickerDialog("Sürüş ekranında gösterilecek değerler", Engine.driveItems, tiles,
+        { p.setDriveTiles(toggleTile(tiles, it)) }) { picking = false }
 }
 
 // ---------------------------------------------------------------------------------------------- Geçmiş

@@ -7,6 +7,8 @@ import kotlinx.coroutines.flow.StateFlow
 import com.ta2fga.rotiva.core.ConnectHint
 import com.ta2fga.rotiva.core.DEFAULT_GEAR_COUNT
 import com.ta2fga.rotiva.core.clampGearCount
+import com.ta2fga.rotiva.core.decodeTiles
+import com.ta2fga.rotiva.core.encodeTiles
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -38,6 +40,11 @@ class Prefs(ctx: Context) {
     val dashboard: StateFlow<List<String>> = _dashboard
     fun setDashboard(v: List<String>) { _dashboard.value = v; sp.edit().putString("dashboard", v.joinToString(",")).apply() }
     fun togglePin(key: String) = setDashboard(if (key in _dashboard.value) _dashboard.value - key else _dashboard.value + key)
+
+    /** Sürüş ekranı kutucukları (sıralı). Kayıt yoksa varsayılan = eski sabit sürüş ekranı. */
+    private val _driveTiles = MutableStateFlow(decodeTiles(sp.getString("drive_tiles", null)))
+    val driveTiles: StateFlow<List<String>> = _driveTiles
+    fun setDriveTiles(v: List<String>) { _driveTiles.value = v; sp.edit().putString("drive_tiles", encodeTiles(v)).apply() }
 
     /** İleri vites sayısı (4..7). Değişince vites öğrenmesi sıfırlanır (bkz. Engine.setGearCount). */
     private val _gearCount = MutableStateFlow(clampGearCount(sp.getInt("gear_count", DEFAULT_GEAR_COUNT)))
