@@ -18,12 +18,6 @@ class TripReport(
     val altProfile: List<Pair<Double, Double>> by lazy {
         thin(samples.filter { it.alt != null }.map { it.dist / 1000 to it.alt!! }, 400)
     }
-    /** (t sn, hız, devir, vites) */
-    class TsPoint(val t: Double, val speed: Double?, val rpm: Double?, val gear: Int?)
-    val series: List<TsPoint> by lazy {
-        val t0 = samples.firstOrNull()?.t ?: 0.0
-        thin(samples.map { TsPoint(it.t - t0, it.speed, it.rpm, it.gear) }, 600)
-    }
     val track: List<TrackPoint> by lazy {
         val t0 = samples.firstOrNull()?.t ?: 0.0
         thin(samples, 600).mapIndexed { i, s ->
@@ -83,8 +77,111 @@ private fun polyline(pts: List<Pair<Double, Double>>, w: Double, h: Double, colo
     else "<polyline points=\"$p\" fill=\"none\" stroke=\"$color\" stroke-width=\"2\"/>"
 }
 
-/** Kendi içinde tam (harici kaynaksız) HTML rapor. */
-fun reportHtml(r: TripReport, title: String = "Sürüş Raporu"): String {
+/** HTML/CSS kimliklerinde kullanılan seri anahtarı (masaüstü app/chart.py ile aynı: speed / rpm / gear). */
+val SpeedSeries.key: String get() = name.lowercase(Locale.US)
+
+private val HTML_SERIES_COLOR = mapOf(SpeedSeries.SPEED to "#3b82f6", SpeedSeries.RPM to "#f97316", SpeedSeries.GEAR to "#22c55e")
+
+/**
+ * Yalnız CSS ile seri aç/kapat (JS gerekmez; yazdırma/PDF o anki seçimi gösterir). Gizli onay kutuları grafikten
+ * önce gelir; '~' kardeş seçicisiyle seriler ve eksen gösterilir/gizlenir. Sol eksen ilk görünen serinindir
+ * (Hız > Devir > Vites). Masaüstü app/report.py toggle_css ile aynı yapı.
+ */
+fun seriesToggleCss(prefix: String = "tc"): String {
+    val i = SpeedSeries.values().associateWith { "#$prefix-${it.key}" }
+    val sb = StringBuilder()
+    sb.append(".tc-in{position:absolute;opacity:0;width:1px;height:1px;margin:0;pointer-events:none}")
+    sb.append(".tc-legend{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.tc-cap{font-size:13px;opacity:.75}")
+    sb.append(".tc-l{display:inline-flex;align-items:center;gap:6px;padding:5px 12px;border:1.5px solid var(--c);border-radius:16px;cursor:pointer;font-size:13px;font-weight:600;opacity:.6;user-select:none;-webkit-user-select:none}")
+    sb.append(".tc-l::before{content:'';display:inline-block;width:14px;height:14px;line-height:12px;text-align:center;font-size:11px;border:2px solid var(--c);border-radius:4px;box-sizing:border-box;color:#fff}")
+    sb.append(".tc-l.tc-off{opacity:.35;cursor:default;border-style:dashed}.tc-ev{font-size:12px;opacity:.75}.tc-ax,.tc-none{display:none}")
+    for (s in SpeedSeries.values()) {
+        val k = s.key; val id = i.getValue(s)
+        sb.append("$id:checked~.tc-legend .tc-l-$k{opacity:1;color:var(--c)}")
+        sb.append("$id:checked~.tc-legend .tc-l-$k::before{content:'\\2713';background:var(--c)}")
+        sb.append("$id:focus-visible~.tc-legend .tc-l-$k{outline:2px solid var(--c);outline-offset:2px}")
+        sb.append("$id:not(:checked)~svg .tc-s-$k{display:none}")
+    }
+    val sp = i.getValue(SpeedSeries.SPEED); val rp = i.getValue(SpeedSeries.RPM); val gr = i.getValue(SpeedSeries.GEAR)
+    sb.append("$sp:checked~svg .tc-ax-speed{display:inline}")
+    sb.append("$sp:not(:checked)~$rp:checked~svg .tc-ax-rpm{display:inline}")
+    sb.append("$sp:not(:checked)~$rp:not(:checked)~$gr:checked~svg .tc-ax-gear{display:inline}")
+    sb.append("$sp:not(:checked)~$rp:not(:checked)~$gr:not(:checked)~svg .tc-none{display:inline}")
+    return sb.toString()
+}
+
+/**
+ * Hız / devir / vites zaman grafiği (SVG) ve üstünde seri aç/kapat düğmeleri. [visible] başlangıçta açık seriler
+ * (uygulamadaki son seçim; varsayılan Hız + Vites); verisi olmayan seri devre dışıdır. Her seri kendi 0..tavan
+ * ölçeğinde çizilir (bkz. [seriesTicks]).
+ */
+fun speedChartHtml(r: TripReport, visible: Set<SpeedSeries> = DEFAULT_SPEED_SERIES, prefix: String = "tc"): String {
+    val pts = r.track.filter { it.speed != null || it.rpm != null }
+    if (pts.size < 2) return ""
+    val avail = seriesWithData(pts)
+    val shown = effectiveSeries(visible, avail)
+    val w = 600.0; val h = 250.0; val l = 44.0; val t = 22.0; val rr = 10.0; val b = 22.0
+    val pw = w - l - rr; val ph = h - t - b
+    val tMax = max(pts.last().t, 1.0)
+    fun x(tt: Double) = l + pw * tt / tMax
+    fun y(v: Double, top: Double) = t + ph - ph * (v / top).coerceIn(0.0, 1.0)
+    val sb = StringBuilder("<div class=\"tchart\"><style>${seriesToggleCss(prefix)}</style>")
+    for (s in SpeedSeries.values()) {
+        sb.append("<input type=\"checkbox\" class=\"tc-in\" id=\"$prefix-${s.key}\"${if (s in shown) " checked" else ""}")
+        sb.append("${if (s in avail) "" else " disabled"} aria-label=\"${s.label}\">")
+    }
+    sb.append("<div class=\"tc-legend\"><span class=\"tc-cap\">Göster:</span>")
+    for (s in SpeedSeries.values()) {
+        val has = s in avail
+        sb.append("<label for=\"$prefix-${s.key}\" class=\"tc-l tc-l-${s.key}${if (has) "" else " tc-off"}\" style=\"--c:${HTML_SERIES_COLOR[s]}\">")
+        sb.append("${s.caption}${if (has) "" else " - veri yok"}</label>")
+    }
+    sb.append("<span class=\"tc-ev\" style=\"color:#ef4444\">| olay</span></div>")
+    sb.append("<svg viewBox=\"0 0 ${w.toInt()} ${h.toInt()}\">")
+    for (s in SpeedSeries.values()) {
+        val tk = seriesTicks(s, pts)
+        sb.append("<g class=\"tc-ax tc-ax-${s.key}\">")
+        for (v in tk.values) {
+            val yy = y(v, tk.niceMax)
+            sb.append("<line x1=\"${f(l)}\" x2=\"${f(l + pw)}\" y1=\"${f(yy)}\" y2=\"${f(yy)}\" stroke=\"#263140\"/>")
+            sb.append("<text x=\"${f(l - 5)}\" y=\"${f(yy + 4)}\" text-anchor=\"end\" font-size=\"11\" fill=\"#8b95a5\">${Math.round(v)}</text>")
+        }
+        sb.append("<text x=\"${f(l - 5)}\" y=\"${f(t - 8)}\" text-anchor=\"end\" font-size=\"11\" font-weight=\"600\" fill=\"${HTML_SERIES_COLOR[s]}\">${s.unit}</text></g>")
+    }
+    for (s in listOf(SpeedSeries.RPM, SpeedSeries.SPEED, SpeedSeries.GEAR)) {
+        val top = seriesTicks(s, pts).niceMax
+        val segs = ArrayList<List<String>>(); var cur = ArrayList<String>(); var lastY: Double? = null
+        for (p in pts) {
+            val v = seriesValue(s, p)
+            if (v == null) { if (cur.size > 1) segs.add(cur); cur = ArrayList(); lastY = null; continue }
+            val xx = x(p.t); val yy = y(v, top)
+            if (s == SpeedSeries.GEAR && lastY != null) cur.add("${f(xx)},${f(lastY)}")
+            cur.add("${f(xx)},${f(yy)}"); lastY = yy
+        }
+        if (cur.size > 1) segs.add(cur)
+        sb.append("<g class=\"tc-s tc-s-${s.key}\">")
+        segs.forEach { sb.append("<polyline points=\"${it.joinToString(" ")}\" fill=\"none\" stroke=\"${HTML_SERIES_COLOR[s]}\" stroke-width=\"${if (s == SpeedSeries.SPEED) 2.2 else 1.6}\" stroke-linejoin=\"round\"/>") }
+        sb.append("</g>")
+    }
+    val t0 = r.samples.firstOrNull()?.t ?: 0.0
+    for (e in r.result.events) {
+        val xx = x(e.ts - t0)
+        if (xx < l || xx > l + pw) continue
+        sb.append("<line x1=\"${f(xx)}\" y1=\"${f(t)}\" x2=\"${f(xx)}\" y2=\"${f(t + ph)}\" stroke=\"#ef4444\" stroke-opacity=\"0.55\"><title>${esc(e.label)}</title></line>")
+    }
+    sb.append("<text class=\"tc-none\" x=\"${f(l + pw / 2)}\" y=\"${f(t + ph / 2)}\" text-anchor=\"middle\" font-size=\"13\" fill=\"#8b95a5\">Göstermek için yukarıdan bir değer seçin</text>")
+    sb.append("<text x=\"${f(l)}\" y=\"${f(h - 6)}\" font-size=\"11\" fill=\"#8b95a5\">0</text>")
+    sb.append("<text x=\"${f(w - rr)}\" y=\"${f(h - 6)}\" text-anchor=\"end\" font-size=\"11\" fill=\"#8b95a5\">${Math.round(tMax / 60)} dk</text>")
+    sb.append("</svg></div><div class=\"k\">Değerleri yukarıdaki düğmelerle açıp kapatabilirsiniz; her değer kendi ölçeğinde çizilir, ")
+    sb.append("sol eksen ilk açık değerin (Hız &gt; Devir &gt; Vites) ölçeğidir. Kırmızı çizgiler: olaylar.</div>")
+    return sb.toString()
+}
+
+/**
+ * Kendi içinde tam (harici kaynaksız, betiksiz) HTML rapor. [visible]: hız grafiğinde başlangıçta açık seriler
+ * (paylaşırken uygulamadaki son seçim); okuyucu düğmelerle açıp kapatabilir.
+ */
+fun reportHtml(r: TripReport, title: String = "Sürüş Raporu", visible: Set<SpeedSeries> = DEFAULT_SPEED_SERIES): String {
     val m = r.m
     val sb = StringBuilder()
     sb.append("<!doctype html><html lang=\"tr\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
@@ -114,22 +211,8 @@ fun reportHtml(r: TripReport, title: String = "Sürüş Raporu"): String {
         sb.append("<h2>Yükseklik profili (mesafeye göre)</h2><svg viewBox=\"0 0 600 200\">${polyline(ap, 600.0, 190.0, "#22c55e", true)}</svg>")
         sb.append("<div class=\"k\">0 - ${tr1(ap.last().first, 1)} km; ${tr1(ap.minOf { it.second }, 0)} - ${tr1(ap.maxOf { it.second }, 0)} m</div>")
     }
-    val se = r.series
-    if (se.size >= 2) {
-        val tMax = se.last().t
-        val sp = se.filter { it.speed != null }.map { it.t to it.speed!! }
-        val rp = se.filter { it.rpm != null }.map { it.t to it.rpm!! }
-        sb.append("<h2>Hız (mavi), devir (turuncu), vites (yeşil) - zamana göre</h2><svg viewBox=\"0 0 600 240\">")
-        sb.append(polyline(sp, 600.0, 230.0, "#3b82f6", xr = 0.0 to tMax, yr = 0.0 to max(120.0, sp.maxOfOrNull { it.second } ?: 120.0)))
-        sb.append(polyline(rp, 600.0, 230.0, "#f97316", xr = 0.0 to tMax, yr = 0.0 to max(4000.0, rp.maxOfOrNull { it.second } ?: 4000.0)))
-        val gp = se.filter { it.gear != null }.map { it.t to it.gear!!.toDouble() }
-        sb.append(polyline(gp, 600.0, 230.0, "#22c55e", xr = 0.0 to tMax, yr = 0.0 to max(6.0, (gp.maxOfOrNull { it.second } ?: 0.0) + 1)))
-        for (e in r.result.events) {
-            val x = e.t / max(tMax, 1.0) * 600
-            sb.append("<line x1=\"${f(x)}\" y1=\"0\" x2=\"${f(x)}\" y2=\"230\" stroke=\"#ef4444\" stroke-opacity=\"0.5\"/>")
-        }
-        sb.append("</svg><div class=\"k\">Kırmızı çizgiler: olaylar</div>")
-    }
+    val chart = speedChartHtml(r, visible)
+    if (chart.isNotEmpty()) sb.append("<h2>Hız, devir ve vites (zamana göre)</h2>").append(chart)
     val rt = r.route
     if (rt.size >= 2) {
         val lat0 = rt.map { it.first }.average()

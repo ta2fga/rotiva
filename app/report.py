@@ -5,6 +5,8 @@ from datetime import datetime
 from html import escape
 
 from . import APP_NAME, APP_VERSION, APP_VEHICLE
+from .chart import (CHART_SERIES, SERIES_LABEL, SERIES_UNIT, effective_series, fmt_tick, normalize_series,
+                    series_caption, series_scale, series_value, series_with_data)
 
 CSS = """body{font-family:Segoe UI,Arial,sans-serif;color:#1d2433;margin:24px}
 h1{color:#1f6feb;margin-bottom:0}h2{border-bottom:2px solid #1f6feb;padding-bottom:4px;margin-top:26px;color:#1d2433}
@@ -37,45 +39,122 @@ def build_html(info: dict, dtcs: list, snapshot: list, meta: dict, notes: str = 
 </body></html>"""
 
 
-def _svg_chart(samples, events, w=860, h=260) -> str:
-    """Hız (mavi), devir (turuncu), vites (yeşil, basamaklı) + olay çizgileri; bağımsız SVG."""
+SERIES_COLORS = {"speed": "#1f6feb", "rpm": "#e8710a", "gear": "#1a7f37"}
+
+
+def toggle_css(prefix: str = "tc") -> str:
+    """Yalnız CSS ile seri aç/kapat (JS gerekmez; yazdırma/PDF o anki seçimi gösterir).
+    Gizli onay kutuları grafikten önce gelir; '~' kardeş seçicisiyle seriler ve eksen gösterilir/gizlenir.
+    Y ekseni görünen ilk serinin (Hız > Devir > Vites) ölçeğidir. Android core/Report.kt ile aynı yapı."""
+    i = {k: f"#{prefix}-{k}" for k in CHART_SERIES}
+    rules = [
+        ".tc-in{position:absolute;opacity:0;width:1px;height:1px;margin:0;pointer-events:none}",
+        ".tc-legend{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}",
+        ".tc-cap{font-size:13px;opacity:.75}",
+        ".tc-l{display:inline-flex;align-items:center;gap:6px;padding:5px 12px;border:1.5px solid var(--c);"
+        "border-radius:16px;cursor:pointer;font-size:13px;font-weight:600;opacity:.6;user-select:none;"
+        "-webkit-user-select:none}",
+        ".tc-l::before{content:'';display:inline-block;width:14px;height:14px;line-height:12px;text-align:center;"
+        "font-size:11px;border:2px solid var(--c);border-radius:4px;box-sizing:border-box;color:#fff}",
+        ".tc-l.tc-off{opacity:.35;cursor:default;border-style:dashed}",
+        ".tc-ev{font-size:12px;opacity:.75}",
+        ".tc-ax,.tc-none{display:none}",
+    ]
+    for k in CHART_SERIES:
+        rules += [
+            f"{i[k]}:checked~.tc-legend .tc-l-{k}{{opacity:1;color:var(--c)}}",
+            f"{i[k]}:checked~.tc-legend .tc-l-{k}::before{{content:'\\2713';background:var(--c)}}",
+            f"{i[k]}:focus-visible~.tc-legend .tc-l-{k}{{outline:2px solid var(--c);outline-offset:2px}}",
+            f"{i[k]}:not(:checked)~svg .tc-s-{k}{{display:none}}",
+        ]
+    sp, rp, gr = i["speed"], i["rpm"], i["gear"]
+    rules += [
+        f"{sp}:checked~svg .tc-ax-speed{{display:inline}}",
+        f"{sp}:not(:checked)~{rp}:checked~svg .tc-ax-rpm{{display:inline}}",
+        f"{sp}:not(:checked)~{rp}:not(:checked)~{gr}:checked~svg .tc-ax-gear{{display:inline}}",
+        f"{sp}:not(:checked)~{rp}:not(:checked)~{gr}:not(:checked)~svg .tc-none{{display:inline}}",
+    ]
+    return "".join(rules)
+
+
+def _svg_chart(samples, events, w=860, h=260, visible=None, prefix="tc") -> str:
+    """Hız / devir / vites (basamaklı) + olay çizgileri; bağımsız SVG ve üstünde seri aç/kapat düğmeleri.
+    visible: başlangıçta açık seriler (varsayılan Hız + Vites); verisi olmayan seri devre dışıdır."""
     if len(samples) < 2:
         return "<p class='muted'>Grafik verisi yok.</p>"
+    avail = series_with_data(samples)
+    shown = effective_series(normalize_series(visible), avail)
     t0, span = samples[0].t, max(samples[-1].t - samples[0].t, 1.0)
-    L, T, R, B = 40, 14, 12, 24
+    L, T, R, B = 46, 22, 12, 24
     pw, ph = w - L - R, h - T - B
     X = lambda t: L + pw * (t - t0) / span                       # noqa: E731
     Y = lambda v, m: T + ph - ph * max(0.0, min(1.0, v / m))     # noqa: E731
+    scale = {k: series_scale(k, samples) for k in CHART_SERIES}
 
-    def line(fn, vmax, col, step=False):
-        pts, last = [], None
+    def line(key, step=False):
+        vmax = scale[key][0]
+        segs, pts, last = [], [], None
         for s in samples:
-            v = fn(s)
+            v = series_value(key, s)
             if v is None:
-                last = None
+                if len(pts) > 1:
+                    segs.append(pts)
+                pts, last = [], None
                 continue
             x, y = X(s.t), Y(v, vmax)
             if step and last is not None:
                 pts.append(f"{x:.1f},{last:.1f}")
             pts.append(f"{x:.1f},{y:.1f}")
             last = y
-        return f"<polyline fill='none' stroke='{col}' stroke-width='1.6' points='{' '.join(pts)}'/>"
+        if len(pts) > 1:
+            segs.append(pts)
+        wd = "2" if key == "speed" else "1.6"
+        return (f"<g class='tc-s tc-s-{key}'>" + "".join(
+            f"<polyline fill='none' stroke='{SERIES_COLORS[key]}' stroke-width='{wd}' stroke-linejoin='round' "
+            f"points='{' '.join(p)}'/>" for p in segs) + "</g>")
+
+    def axis(key):
+        top, ticks = scale[key]
+        out = [f"<g class='tc-ax tc-ax-{key}'>"]
+        for v in ticks:
+            y = Y(v, top)
+            out.append(f"<line x1='{L}' x2='{L + pw}' y1='{y:.1f}' y2='{y:.1f}' stroke='#dde3ec'/>"
+                       f"<text x='{L - 5}' y='{y + 4:.1f}' text-anchor='end' font-size='11' fill='#6b7587'>"
+                       f"{fmt_tick(v)}</text>")
+        out.append(f"<text x='{L - 5}' y='{T - 8}' text-anchor='end' font-size='11' font-weight='600' "
+                   f"fill='{SERIES_COLORS[key]}'>{SERIES_UNIT[key]}</text></g>")
+        return "".join(out)
     ev = "".join(
         f"<line x1='{X(t0 + e['t']):.1f}' x2='{X(t0 + e['t']):.1f}' y1='{T}' y2='{T + ph}' stroke='"
         f"{'#cf222e' if e['type'] in ('harsh_accel', 'harsh_brake', 'over_rev', 'cold_abuse') else '#b45309'}' "
         f"stroke-dasharray='3 3'><title>{escape(e['label'])}: {escape(e['text'])}</title></line>" for e in events)
-    return (f"<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}' style='background:#f5f7fa'>"
-            f"<rect x='{L}' y='{T}' width='{pw}' height='{ph}' fill='none' stroke='#c9d1de'/>"
-            + line(lambda s: s.speed, 160.0, "#1f6feb") + line(lambda s: s.rpm, 4500.0, "#e8710a")
-            + line(lambda s: s.gear, max([5] + [s.gear for s in samples if s.gear]) + 0.5, "#1a7f37", True) + ev +
+    inputs = "".join(
+        f"<input type='checkbox' class='tc-in' id='{prefix}-{k}'{' checked' if k in shown else ''}"
+        f"{'' if k in avail else ' disabled'} aria-label='{SERIES_LABEL[k]}'>" for k in CHART_SERIES)
+    labels = "".join(
+        f"<label for='{prefix}-{k}' class='tc-l tc-l-{k}{'' if k in avail else ' tc-off'}' "
+        f"style='--c:{SERIES_COLORS[k]}'>{series_caption(k)}{'' if k in avail else ' - veri yok'}"
+        "</label>" for k in CHART_SERIES)
+    return (f"<div class='tchart'><style>{toggle_css(prefix)}</style>{inputs}"
+            f"<div class='tc-legend'><span class='tc-cap'>Göster:</span>{labels}"
+            "<span class='tc-ev'>Kesikli çizgi: olay</span></div>"
+            f"<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}' viewBox='0 0 {w} {h}' "
+            "style='background:#f5f7fa;max-width:100%;height:auto'>"
+            + "".join(axis(k) for k in CHART_SERIES)
+            + f"<rect x='{L}' y='{T}' width='{pw}' height='{ph}' fill='none' stroke='#c9d1de'/>"
+            + line("rpm") + line("speed") + line("gear", True) + ev
+            + f"<text class='tc-none' x='{L + pw / 2:.0f}' y='{T + ph / 2:.0f}' text-anchor='middle' font-size='13' "
+            "fill='#6b7587'>Göstermek için yukarıdan bir değer seçin</text>"
             f"<text x='{L}' y='{h - 6}' font-size='11' fill='#6b7587'>0</text>"
-            f"<text x='{w - 70}' y='{h - 6}' font-size='11' fill='#6b7587'>{int(span // 60)} dk</text></svg>"
-            "<p class='muted'>Mavi: hız (0-160 km/s) &middot; Turuncu: devir (0-4500 d/dk) &middot; "
-            "Yeşil: tahmini vites &middot; Kesikli çizgi: olay</p>")
+            f"<text x='{w - R}' y='{h - 6}' text-anchor='end' font-size='11' fill='#6b7587'>{int(span // 60)} dk</text>"
+            "</svg></div>"
+            "<p class='muted'>Değerleri yukarıdaki düğmelerle açıp kapatabilirsiniz; her değer kendi ölçeğinde "
+            "çizilir, sol eksen ilk açık değerin (Hız &gt; Devir &gt; Vites) ölçeğidir. Vites tahminidir.</p>")
 
 
-def build_trip_html(j: dict, samples: list) -> str:
-    """Sürüş raporu. j: trip özet sözlüğü (puan, alt puanlar, olaylar, ipuçları)."""
+def build_trip_html(j: dict, samples: list, visible=None) -> str:
+    """Sürüş raporu. j: trip özet sözlüğü (puan, alt puanlar, olaylar, ipuçları).
+    visible: grafikte başlangıçta açık seriler (uygulamadaki son seçim; varsayılan Hız + Vites)."""
     m = j.get("metrics", {})
     subs = [(k, v) for k, v in j.get("subs", {}).items()]
     tips = "".join(f"<li class='{'ok' if t['kind'] == 'good' else ''}'>{escape(t['text'])}</li>"
@@ -96,7 +175,7 @@ def build_trip_html(j: dict, samples: list) -> str:
           f"%{m.get('idle_share', 0) * 100:.0f}")])}
 <h2>Alt puanlar</h2>{_table(["Başlık", "Puan"], subs)}
 <h2>Koçluk ipuçları</h2><ul>{tips or "<li>-</li>"}</ul>
-<h2>Grafik</h2>{_svg_chart(samples, j.get("events", []))}
+<h2>Grafik</h2>{_svg_chart(samples, j.get("events", []), visible=visible)}
 <h2>Olaylar</h2>{_table(["Zaman", "Olay", "Ayrıntı"], ev)}
 <p class="muted">Vites oranları (km/s / 1000 d/dk): {escape(ratios)}. Vites bilgisi araçtan okunmaz; devir/hız oranından tahmin edilir.</p>
 <p class="muted">Bu rapor otomatik üretilmiştir. Sürüş sırasında uygulamayı kullanmayın.</p>
