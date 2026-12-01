@@ -59,6 +59,7 @@ def toggle_css(prefix: str = "tc") -> str:
         ".tc-l.tc-off{opacity:.35;cursor:default;border-style:dashed}",
         ".tc-ev{font-size:12px;opacity:.75}",
         ".tc-ax,.tc-none{display:none}",
+        ".tchart{break-inside:avoid;page-break-inside:avoid;-webkit-print-color-adjust:exact;print-color-adjust:exact}",
     ]
     for k in CHART_SERIES:
         rules += [

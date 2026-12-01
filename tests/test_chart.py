@@ -86,6 +86,13 @@ class HtmlChartTest(unittest.TestCase):
         self.assertIn("Kesikli çizgi: olay", html)
 
 
+    def test_print_keeps_legend_with_chart(self):
+        # yazdırırken düğmeler (seçili durum) grafikten ayrı sayfaya düşmesin, renkleri korunsun
+        css = report.toggle_css()
+        self.assertIn(".tchart{break-inside:avoid;page-break-inside:avoid;", css)
+        self.assertIn("print-color-adjust:exact", css)
+
+
 class SettingsTest(unittest.TestCase):
     def test_persist(self):
         p = os.path.join(tempfile.mkdtemp(), "settings.json")

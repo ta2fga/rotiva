@@ -95,6 +95,7 @@ fun seriesToggleCss(prefix: String = "tc"): String {
     sb.append(".tc-l{display:inline-flex;align-items:center;gap:6px;padding:5px 12px;border:1.5px solid var(--c);border-radius:16px;cursor:pointer;font-size:13px;font-weight:600;opacity:.6;user-select:none;-webkit-user-select:none}")
     sb.append(".tc-l::before{content:'';display:inline-block;width:14px;height:14px;line-height:12px;text-align:center;font-size:11px;border:2px solid var(--c);border-radius:4px;box-sizing:border-box;color:#fff}")
     sb.append(".tc-l.tc-off{opacity:.35;cursor:default;border-style:dashed}.tc-ev{font-size:12px;opacity:.75}.tc-ax,.tc-none{display:none}")
+    sb.append(".tchart{break-inside:avoid;page-break-inside:avoid;-webkit-print-color-adjust:exact;print-color-adjust:exact}")   // yazdırırken düğmeler grafikten ayrılmasın
     for (s in SpeedSeries.values()) {
         val k = s.key; val id = i.getValue(s)
         sb.append("$id:checked~.tc-legend .tc-l-$k{opacity:1;color:var(--c)}")

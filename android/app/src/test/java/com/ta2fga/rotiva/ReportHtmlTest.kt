@@ -45,6 +45,12 @@ class ReportHtmlTest {
         assertTrue(html.contains("Vites - veri yok"))
     }
 
+    @Test fun printKeepsLegendWithChart() {
+        val css = seriesToggleCss()
+        assertTrue(css.contains(".tchart{break-inside:avoid;page-break-inside:avoid;"))
+        assertTrue(css.contains("print-color-adjust:exact"))
+    }
+
     @Test fun cssKeyMatchesDesktop() {
         assertEquals(listOf("speed", "rpm", "gear"), SpeedSeries.values().map { it.key })
     }
