@@ -546,5 +546,7 @@ object Engine {
     }
     fun gearRatios(): DoubleArray = gearEst.ratios
     fun gearCounts(): IntArray = gearEst.counts
+    fun gearIdleRpm(): Double = gearEst.idleRpm
+    fun gearStateJson(): String = gearEst.toJson().toString(1)
 
 }

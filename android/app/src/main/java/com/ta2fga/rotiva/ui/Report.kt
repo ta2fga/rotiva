@@ -62,6 +62,7 @@ import kotlin.math.min
 fun ReportScreen(id: String, onBack: () -> Unit) {
     val ctx = LocalContext.current
     var report by remember(id) { mutableStateOf<TripReport?>(null) }
+    val rawShare = rememberRawShare()
     LaunchedEffect(id) {
         report = withContext(Dispatchers.Default) { TripReport.build(Engine.store.loadSamples(id)) }
     }
@@ -69,8 +70,13 @@ fun ReportScreen(id: String, onBack: () -> Unit) {
         Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onBack) { Text("‹ Geri") }
             Text("Sürüş Raporu", fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-            OutlinedButton(onClick = { report?.let { shareReport(ctx, it, id) } }, enabled = report != null) { Text("Paylaş (HTML)") }
         }
+        // dar ekranda başlıkla aynı satıra sığmaz: paylaşım düğmeleri ayrı satırda, sağa yaslı
+        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+            OutlinedButton(onClick = { report?.let { shareReport(ctx, it, id) } }, enabled = report != null) { Text("Paylaş (HTML)") }
+            OutlinedButton(onClick = { rawShare.request(id) }, enabled = !rawShare.busy) { Text("Ham veri (CSV)") }
+        }
+        RawShareHost(rawShare)
         val r = report
         if (r == null) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
         else ReportBody(r, ctx)

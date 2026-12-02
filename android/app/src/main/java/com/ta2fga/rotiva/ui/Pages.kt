@@ -40,12 +40,15 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -471,6 +474,8 @@ fun PageHistory(onOpen: (String) -> Unit) {
     var trips by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var del by remember { mutableStateOf<String?>(null) }
     val trip by Engine.trip.collectAsStateWithLifecycle()
+    val rawShare = rememberRawShare()
+    RawShareHost(rawShare)
     LaunchedEffect(trip.active, del) { trips = Engine.store.list() }
     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
         Text("Geçmiş", fontSize = 24.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(vertical = 8.dp))
@@ -490,7 +495,15 @@ fun PageHistory(onOpen: (String) -> Unit) {
                         }
                         Text(score?.toString() ?: "—", fontSize = 34.sp, fontWeight = FontWeight.Bold,
                             color = when { score == null -> LocalExtra.current.muted; score >= 80 -> LocalExtra.current.ok; score >= 60 -> LocalExtra.current.warn; else -> LocalExtra.current.crit })
-                        TextButton(onClick = { del = j.getString("id") }) { Text("Sil") }
+                        Box {
+                            var menu by remember { mutableStateOf(false) }
+                            IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, contentDescription = "Seçenekler") }
+                            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                                DropdownMenuItem(text = { Text("Ham veriyi paylaş (CSV)") },
+                                    onClick = { menu = false; rawShare.request(j.getString("id")) })
+                                DropdownMenuItem(text = { Text("Sil") }, onClick = { menu = false; del = j.getString("id") })
+                            }
+                        }
                     }
                 }
             }
