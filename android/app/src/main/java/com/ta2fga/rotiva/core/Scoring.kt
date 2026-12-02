@@ -14,7 +14,7 @@ data class ScoreCfg(
     val accelWindowS: Double = 1.0,
     val harshMinS: Double = 1.0, val harshMinSamples: Int = 2,
     // hız türevi güvenilirliği: Engine son iyi değeri OBD'de en çok obdHoldS, GPS'te gpsHoldS sn tekrarlar (bayat);
-    // ardışık iki ölçüm arasında > maxPlausibleMs2 değişim fiziksel değil (kaynak/ölçüm hatası);
+    // ardışık iki ölçüm arasında (en az accelWindowS üzerinden) > maxPlausibleMs2 değişim fiziksel değil (kaynak/ölçüm hatası);
     // ±spikeMs2'yi aşan tek noktalık ters yönlü sıçrama (GPS yansıması) atılır
     val obdHoldS: Double = 2.5, val gpsHoldS: Double = 4.0, val maxPlausibleMs2: Double = 10.0, val spikeMs2: Double = 3.0,
     val jumpMs2: Double = 2.0,
@@ -120,12 +120,13 @@ fun distanceKm(S: List<Sample>, cfg: ScoreCfg = DEFAULT_CFG): Double {
 
 /**
  * Hız kaynağı: 0 yok, 1 OBD, 2 GPS (Engine OBD hızı yoksa GPS hızını yazar; o zaman ikisi birebir eşittir),
- * 3 belirsiz (dururken ikisi de 0).
+ * 3 belirsiz: dururken ikisi de 0 ya da tam sayı eşitlik. OBD hızı tam sayı km/s'dir; kayıtlı CSV'de GPS hızı 2 basamağa
+ * yuvarlandığından seyirde saatte onlarca kez tesadüfen OBD'ye eşit çıkar; bu, kaynak geçişi sanılıp türevi bölmemeli.
  */
 private fun speedSrc(s: Sample): Int {
     val v = s.speed ?: return 0
     val g = s.gpsSpeed
-    return if (g != null && abs(v - g) < 1e-6) (if (v < 1.0) 3 else 2) else 1
+    return if (g != null && abs(v - g) < 1e-6) (if (v < 1.0 || abs(v - Math.rint(v)) < 1e-6) 3 else 2) else 1
 }
 
 /**
@@ -139,6 +140,17 @@ private fun speedSrc(s: Sample): Int {
  * Sonuç, [accelWindowS] sn'lik geriye bakan ortalama ivmedir; hesaplanamayan örnekler null.
  */
 fun accelerations(S: List<Sample>, cfg: ScoreCfg = DEFAULT_CFG): Array<Double?> {
+    val acc = speedAccel(S, cfg)
+    // OBD türevi hesaplanamayan örneklerde (kaynak geçişi / boşluk sonrası ilk saniye) GPS hızının kendi türevi: OBD
+    // takılıp GPS'e geçilen anda başlayan gerçek bir sert fren yoksa iki segment arasında kaybolur
+    if (S.any { speedSrc(it) == 1 } && S.any { it.gpsSpeed != null }) {
+        val ag = speedAccel(S.map { Sample(it.t, speed = it.gpsSpeed, gpsSpeed = it.gpsSpeed) }, cfg)
+        for (i in acc.indices) if (acc[i] == null && S[i].speed != null) acc[i] = ag[i]
+    }
+    return acc
+}
+
+private fun speedAccel(S: List<Sample>, cfg: ScoreCfg): Array<Double?> {
     val n = S.size
     val acc = arrayOfNulls<Double>(n)
     var i = 0
@@ -152,13 +164,13 @@ fun accelerations(S: List<Sample>, cfg: ScoreCfg = DEFAULT_CFG): Array<Double?> 
             if (src == 3) src = s2
             k++
         }
-        segmentAccel(S, i, k, if (src == 2) cfg.gpsHoldS else cfg.obdHoldS, cfg, acc)
+        segmentAccel(S, i, k, if (src == 2) cfg.gpsHoldS else cfg.obdHoldS, src == 2, cfg, acc)
         i = k + 1
     }
     return acc
 }
 
-private fun segmentAccel(S: List<Sample>, a: Int, b: Int, holdS: Double, cfg: ScoreCfg, acc: Array<Double?>) {
+private fun segmentAccel(S: List<Sample>, a: Int, b: Int, holdS: Double, gps: Boolean, cfg: ScoreCfg, acc: Array<Double?>) {
     // çapalar: eşit değer dizisinin ilk örneği (kısa tekrar bayat olabilir: değişim diziye yayılır). Dizi [holdS]'den
     // uzunsa değer gerçekten sabitti, son örneği de çapadır; ama son [holdS] sn'si yine bayat tekrar olabilir.
     val at = ArrayList<Double>(); val av = ArrayList<Double>(); val ai = ArrayList<Int>()
@@ -168,8 +180,16 @@ private fun segmentAccel(S: List<Sample>, a: Int, b: Int, holdS: Double, cfg: Sc
         var l = r
         while (l + 1 <= b && S[l + 1].speed == S[r].speed) l++
         val v = S[r].speed!! / 3.6
-        at.add(S[r].t); av.add(v); ai.add(r)
-        if (S[l].t - S[r].t > holdS) {
+        // GPS'e geçilen anda tutulan GPS değeri önceki (OBD) örneklerde zaten görünüyor olabilir (GPS kesintisi):
+        // ilk görünüş anı oradan alınır, yoksa tutma + sıçrama segment başında sahte ivme üretir
+        var t0 = S[r].t
+        if (gps && r == a) {
+            var p = a
+            while (p > 0 && S[p - 1].gpsSpeed == S[a].speed && S[p].t - S[p - 1].t <= cfg.maxDt) p--
+            t0 = S[p].t
+        }
+        at.add(t0); av.add(v); ai.add(r)
+        if (S[l].t - t0 > holdS) {
             val te = S[l].t - holdS
             var ie = l; while (ie > r && S[ie].t > te) ie--
             stale.add(Triple(at.size, te, ie))
@@ -185,6 +205,8 @@ private fun segmentAccel(S: List<Sample>, a: Int, b: Int, holdS: Double, cfg: Sc
         val s1 = slope(k)
         if (abs(s1) < cfg.jumpMs2) continue
         if (k + 2 < at.size && slope(k + 1) * Math.signum(s1) >= 0.5 * abs(s1)) continue
+        // hemen ardından ters yönde dik adım: tek noktalık sıçrama (aşağıda atılır); yayılırsa sıçramanın dönüşü sahte olay olur
+        if (k + 2 < at.size && abs(s1) >= cfg.spikeMs2 && slope(k + 1) * Math.signum(s1) <= -cfg.spikeMs2) continue
         if (te <= at[k - 1] + 1e-6) { at.removeAt(k); av.removeAt(k); ai.removeAt(k) }
         else { at[k] = te; ai[k] = ie }
     }
@@ -202,7 +224,9 @@ private fun segmentAccel(S: List<Sample>, a: Int, b: Int, holdS: Double, cfg: Sc
     var p0 = 0
     for (q in 0 until at.size) {
         val last = q == at.size - 1
-        val brk = !last && abs((av[q + 1] - av[q]) / max(at[q + 1] - at[q], 1e-3)) > cfg.maxPlausibleMs2
+        // adım en az accelWindowS üzerinden değerlendirilir: OBD okuma anı tik anından ~0,5 sn kayabildiğinden 0,5 sn
+        // aralıkla gelen gerçek bir sert fren (-6..-7 m/s²) iki tik arasında -10 m/s²'yi aşar ve türevi tam tepede bölerdi
+        val brk = !last && abs((av[q + 1] - av[q]) / max(at[q + 1] - at[q], cfg.accelWindowS)) > cfg.maxPlausibleMs2
         if (!last && !brk) continue
         val i0 = ai[p0]; val i1 = if (last) b else ai[q + 1] - 1
         fun u(t: Double): Double {
@@ -235,15 +259,16 @@ private fun phoneMean(S: List<Sample>, winS: Double): DoubleArray {
 
 /**
  * Telefon ivmeölçeri bu sürüşte hız türeviyle uyuşuyor mu? (ileri eksen doğru öğrenilmiş, montaj sağlam, yerçekimi
- * süzgeci ivmeyi bastırmıyor). 0..2 örnek gecikmeyle (GPS hızı gecikir) en iyi korelasyon; yeterli veri yoksa null.
+ * süzgeci ivmeyi bastırmıyor). Hız türevi telefona göre 0..2 örnek gecikebilir (GPS hızı gecikir): acc[i] ile
+ * gl[i - lag] eşlenir; en iyi korelasyon. Yeterli veri yoksa null.
  */
 fun phoneTrust(S: List<Sample>, acc: Array<Double?>, gl: DoubleArray, cfg: ScoreCfg = DEFAULT_CFG): Boolean? {
     var best: Boolean? = null
     for (lag in 0..2) {
         var n = 0; var sx = 0.0; var sy = 0.0; var sxx = 0.0; var syy = 0.0; var sxy = 0.0
-        for (i in 0 until S.size - lag) {
+        for (i in lag until S.size) {
             val x = acc[i] ?: continue
-            val y = gl[i + lag]
+            val y = gl[i - lag]
             if (y.isNaN() || (S[i].speed ?: 0.0) < 10) continue
             n++; sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y
         }
@@ -314,7 +339,7 @@ private fun longEvents(S: List<Sample>, acc: Array<Double?>, gl: DoubleArray, tr
                 if (pAvail && trusted == true && pMax < thrE * cfg.rejectK) continue
                 out.add(LongEv(e.a, e.b, sign * vMax, if (hasAccel) 0.5 else 1.0, false, false))
             }
-            pHit && vAvail && vMax >= thrE * cfg.confirmK -> out.add(LongEv(e.a, e.b, sign * vMax, 1.0, true, false))
+            pHit && vAvail && vMax >= thrE * cfg.confirmK -> out.add(LongEv(e.a, e.b, sign * max(vMax, pMax), 1.0, true, false))
             else -> {
                 if (vAvail && vMax < thrE * cfg.rejectK) continue
                 val w = if (!vAvail && trusted == true) 1.0 else 0.5

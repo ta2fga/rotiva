@@ -13,7 +13,7 @@ CONFIG = dict(
     harsh_brake_ms2=-3.5,       # hissedilen yavaşlama ≈ 0,36 g (Android ScoreCfg ile aynı)
     accel_window_s=1.0,
     harsh_min_s=1.0, harsh_min_samples=2,     # 1 sn'lik ortalama ivme en az bu kadar eşik ötesinde kalmalı
-    # hız türevi güvenilirliği: son iyi değer en çok obd_hold_s sn tekrarlanır (bayat); > max_plausible_ms2 adım
+    # hız türevi güvenilirliği: son iyi değer en çok obd_hold_s sn tekrarlanır (bayat); > max_plausible_ms2 adım (en az 1 sn üzerinden)
     # fiziksel değil; ±spike_ms2'yi aşan tek noktalık ters yönlü sıçrama atılır
     obd_hold_s=2.5, max_plausible_ms2=10.0, spike_ms2=3.0, jump_ms2=2.0,
     over_rev_rpm=3500,
@@ -119,6 +119,9 @@ def _segment_accel(S, a, b, hold_s, cfg, acc):
             continue
         if k + 2 < len(at) and slope(k + 1) * (1 if s1 > 0 else -1) >= 0.5 * abs(s1):
             continue
+        # hemen ardından ters yönde dik adım: tek noktalık sıçrama (aşağıda atılır); yayılırsa dönüşü sahte olay olur
+        if k + 2 < len(at) and abs(s1) >= cfg["spike_ms2"] and slope(k + 1) * (1 if s1 > 0 else -1) <= -cfg["spike_ms2"]:
+            continue
         if te <= at[k - 1] + 1e-6:
             del at[k], av[k], ai[k]
         else:
@@ -137,7 +140,9 @@ def _segment_accel(S, a, b, hold_s, cfg, acc):
     p0 = 0
     for q in range(len(at)):
         last = q == len(at) - 1
-        brk = not last and abs((av[q + 1] - av[q]) / max(at[q + 1] - at[q], 1e-3)) > cfg["max_plausible_ms2"]
+        # adım en az accel_window_s üzerinden: OBD okuma anı tikten ~0,5 sn kayabilir; 0,5 sn aralıkla gelen gerçek sert
+        # fren (-6..-7 m/s²) iki örnek arasında -10 m/s²'yi aşıp türevi tam tepede bölmesin
+        brk = not last and abs((av[q + 1] - av[q]) / max(at[q + 1] - at[q], w)) > cfg["max_plausible_ms2"]
         if not last and not brk:
             continue
         i0, i1 = ai[p0], (b if last else ai[q + 1] - 1)

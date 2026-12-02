@@ -249,6 +249,93 @@ class ScoringTest {
         assertEquals(1.0, analyze(noPhone).events.single { it.type == "harsh_brake" }.weight, 1e-9)
     }
 
+    // ------------------------------------------------------------------ QA: kaçırılan gerçek olaylar / kaynak çıkarımı
+    /** OBD okuma anı tikten 0..0,45 sn geride (okuma döngüsü tikle hizalı değil); tamsayı km/s. */
+    private fun jitteredObd(seconds: Int, f: (Double) -> Double): List<Sample> {
+        val out = ArrayList<Sample>()
+        var t = 0.0; var i = 0
+        while (t <= seconds) {
+            val age = if (i % 2 == 0) 0.0 else 0.45
+            out.add(Sample(t = 1000 + t, speed = Math.round(f(t - age)).toDouble(), rpm = 2000.0, gear = 3))
+            t += 0.5; i++
+        }
+        return out
+    }
+
+    @Test fun realHardBrakeWithJitteredObdTimingIsDetected() {
+        // gerçek -6,5 m/s² / 2,3 sn fren; okuma zamanı kaydığından iki tik arası adım > 10 m/s²'ye çıkıyor. Bu adım
+        // "fiziksel olmayan" sayılıp türev tam tepede bölünüyor ve fren kaçıyordu
+        val v: (Double) -> Double = { t -> when { t < 60 -> 70.0; t < 62.3 -> 70 - (t - 60) * 6.5 * 3.6; else -> 70 - 2.3 * 6.5 * 3.6 } }
+        val S = jitteredObd(120, v)
+        assertTrue((1 until S.size).any { (S[it - 1].speed!! - S[it].speed!!) / 3.6 / 0.5 > 10.0 })
+        val e = analyze(S).events.single { it.type == "harsh_brake" }
+        assertTrue(e.value.toString(), e.value <= -5.0)
+    }
+
+    @Test fun lonelyDropAfterLongConstantRunIsNotHarsh() {
+        // 30 sn sabit 60 km/s, tek örnek 40 (okuma hatası) ve 120. sn'de tek örnek 80: sıçrama atılmalı; bayat
+        // aralığa yayılıp dönüşü sahte sert hızlanma / fren olmamalı
+        val S = build(200, -6.0, { t -> if (t == 90.0) 40.0 else if (t == 120.0) 80.0 else 60.0 })
+        val types = analyze(S).events.map { it.type }
+        assertFalse(types.toString(), "harsh_accel" in types || "harsh_brake" in types)
+    }
+
+    @Test fun coincidentalIntegerGpsEqualityDoesNotSplitObd() {
+        // kayıtlı CSV'de GPS hızı 2 basamak: seyirde ara sıra OBD tamsayısına birebir eşit çıkar (ör. 58,00); bu
+        // kaynak geçişi sayılıp türev bölünmemeli (canlı analizle yeniden açılan rapor aynı sonucu vermeli)
+        val S = (0..200).map { i ->
+            val t = i * 0.5; val v = Math.round(50 + 10 * kotlin.math.sin(t / 10)).toDouble()
+            Sample(t = 1000 + t, speed = v, rpm = 2000.0, gpsSpeed = if (i % 25 == 0) v else v - 0.63)
+        }
+        val acc = accelerations(S)
+        assertTrue((3 until S.size).all { acc[it] != null })
+    }
+
+    @Test fun gpsValueHeldBeforeSourceSwitchIsNotHarshAccel() {
+        // OBD 17 km/s'de takılır (10. sn), GPS de kesik (son fix 9,5. sn, 16,17 km/s tutuluyor). 12,5. sn'de OBD
+        // bayatlayınca hız = tutulan GPS değeri; 13,5. sn'de yeni fix (gerçek: 11. sn'den beri 1,8 m/s² yumuşak
+        // hızlanma). GPS değeri 9,5. sn'den beri tutuluyordu; segment başı "ilk görünüş" sanılırsa sahte sert hızlanma
+        val v: (Double) -> Double = { t -> if (t < 11) 17.0 else 17 + (t - 11) * 1.8 * 3.6 }
+        val S = (0..80).map { i ->
+            val t = i * 0.5
+            val fixT = if (t >= 9.5 && t < 13.5) 9.5 else kotlin.math.floor(t - 0.5) + 0.5
+            val gps = if (fixT == 9.5) 16.17 else Math.round((v(fixT - 0.5) + 0.37 + ((fixT * 2).toInt() % 3) * 0.13) * 100) / 100.0
+            val obd = if (t < 12.5) 17.0 else null
+            Sample(t = 1000 + t, speed = obd ?: gps, rpm = if (obd != null) 1000.0 + i else null, gpsSpeed = gps)
+        }
+        assertFalse(analyze(S).events.any { it.type == "harsh_accel" })
+    }
+
+    @Test fun hardBrakeAcrossObdStallAndGpsSwitchIsDetected() {
+        // OBD 29,5. sn'de takılır (70 tutulur), 32. sn'de bayatlar -> GPS; fren (-6 m/s², 70 -> 20 km/s) tam bu arada.
+        // OBD türevi iki segment arasında yok: GPS hızının kendi türevi boşluğu doldurmalı
+        val v: (Double) -> Double = { t -> when { t < 30 -> 70.0; t < 32.31 -> 70 - (t - 30) * 6 * 3.6; else -> 20.0 } }
+        val S = (0..120).map { i ->
+            val t = i * 0.5
+            val gps = Math.round((v(kotlin.math.floor(t) - 0.5) + 0.37) * 100) / 100.0
+            val obd = when { t < 29.5 -> Math.round(v(t)).toDouble(); t < 32.0 -> 70.0; t < 35.0 -> null; else -> Math.round(v(t)).toDouble() }
+            Sample(t = 1000 + t, speed = obd ?: gps, rpm = 2000.0, gpsSpeed = gps)
+        }
+        assertTrue(analyze(S).events.any { it.type == "harsh_brake" })
+    }
+
+    @Test fun phoneTrustLagIsPhoneLeadingSpeed() {
+        // hız türevi (GPS) telefonun 2 örnek gerisinde: güvenilirlik doğru yönde aranmalı (acc[i] ~ gl[i - 2])
+        val r0 = rnd(7)
+        val x = DoubleArray(200) { r0.nextGaussian() }
+        val S = (0 until 200).map { Sample(t = 1000 + it * 0.5, speed = 50.0) }
+        val acc = Array<Double?>(200) { if (it >= 2) x[it - 2] else null }
+        assertTrue(phoneTrust(S, acc, x) == true)
+    }
+
+    @Test fun phoneTriggeredSpeedConfirmedBrakeShowsStrongerValue() {
+        // hız türevi -3 m/s² (eşiğin 0,7 katından fazla, doğrular), telefon -4,5 m/s²: gösterilen değer eşik altı olmamalı
+        val v: (Double) -> Double = { t -> when { t < 60 -> 70.0; t < 63 -> 70 - (t - 60) * 3 * 3.6; else -> 70 - 9 * 3.6 } }
+        val S = build(120, 0.0, v) { s, t -> s.gLong = (if (t > 60.0 && t <= 63.0) -4.5 else 0.0) / VehicleFrame.G }
+        val e = analyze(S).events.single { it.type == "harsh_brake" }
+        assertTrue(e.value.toString(), e.value <= -3.5)
+    }
+
     @Test fun engineBrakingOnDescentIsNotRidingBrakes() {
         // -5 % inişte motor freniyle hafif yavaşlama (-0,5 m/s²; fren gücü ~1 m/s²) ve sonra gazla geri alma
         val f: (Double) -> Double = { t -> val p = t % 12; if (p < 8) 60 - p * 0.5 * 3.6 else 45.6 + (p - 8) / 4 * 14.4 }

@@ -745,6 +745,26 @@ class ScoringTest(unittest.TestCase):
         self.assertNotIn("harsh_brake", types)
         self.assertNotIn("harsh_accel", types)
 
+    def test_real_hard_brake_with_jittered_obd_timing_detected(self):
+        """OBD okuma anı tikten 0..0,45 sn geride: gerçek -6,5 m/s² frende iki örnek arası adım > 10 m/s²'ye çıkar;
+        "fiziksel olmayan" sayılıp türev tepede bölünmemeli (Android realHardBrakeWithJitteredObdTimingIsDetected)."""
+        def v(t):
+            return 70.0 if t < 60 else (70 - (t - 60) * 6.5 * 3.6 if t < 62.3 else 70 - 2.3 * 6.5 * 3.6)
+        S = [Sample(T0 + i * 0.5, 2000, float(round(v(i * 0.5 - (0.45 if i % 2 else 0.0)))), 40, 85, None, None, 3)
+             for i in range(241)]
+        self.assertTrue(any((a.speed - b.speed) / 3.6 / 0.5 > 10 for a, b in zip(S, S[1:])))
+        ev = [e for e in scoring.analyze(S)["events"] if e["type"] == "harsh_brake"]
+        self.assertEqual(len(ev), 1)
+        self.assertLessEqual(ev[0]["value"], -5.0)
+
+    def test_lonely_drop_after_long_constant_run_is_not_harsh(self):
+        """Uzun sabit hızdan sonra tek örneklik okuma hatası (40 / 80 km/s): sıçrama atılır, bayat aralığa yayılıp
+        dönüşü sahte olay olmaz (Android lonelyDropAfterLongConstantRunIsNotHarsh)."""
+        S = self._samples(lambda t: 40.0 if t == 90.0 else (80.0 if t == 120.0 else 60.0))
+        types = [e["type"] for e in scoring.analyze(S)["events"]]
+        self.assertNotIn("harsh_brake", types)
+        self.assertNotIn("harsh_accel", types)
+
     def test_thresholds_in_config(self):
         cfg = dict(scoring.CONFIG, over_rev_rpm=9000, harsh_accel_ms2=99, harsh_brake_ms2=-99)
         S, _ = build_samples(1)
