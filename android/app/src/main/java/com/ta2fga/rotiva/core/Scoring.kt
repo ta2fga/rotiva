@@ -9,8 +9,20 @@ import kotlin.math.roundToInt
 /** Sürüş puanlama (desktop app/scoring.py) + eğim bağlamı + ivmeölçer çapraz doğrulama + viraj. */
 data class ScoreCfg(
     val harshAccelMs2: Double = 2.5,
-    val harshBrakeMs2: Double = -3.0,
+    // sert fren: hissedilen (ölçülen) yavaşlama ≈ 0,36 g; 1 sn'lik ortalama ivme en az harshMinS boyunca eşiğin altında
+    val harshBrakeMs2: Double = -3.5,
     val accelWindowS: Double = 1.0,
+    val harshMinS: Double = 1.0, val harshMinSamples: Int = 2,
+    // hız türevi güvenilirliği: Engine son iyi değeri OBD'de en çok obdHoldS, GPS'te gpsHoldS sn tekrarlar (bayat);
+    // ardışık iki ölçüm arasında > maxPlausibleMs2 değişim fiziksel değil (kaynak/ölçüm hatası);
+    // ±spikeMs2'yi aşan tek noktalık ters yönlü sıçrama (GPS yansıması) atılır
+    val obdHoldS: Double = 2.5, val gpsHoldS: Double = 4.0, val maxPlausibleMs2: Double = 10.0, val spikeMs2: Double = 3.0,
+    val jumpMs2: Double = 2.0,
+    // iki kaynak uyuşuyor: diğeri eşiğin confirmK katına ulaştı; açıkça yumuşak: rejectK katının altında kaldı
+    val confirmK: Double = 0.7, val rejectK: Double = 0.5,
+    // telefon ivmeölçeri hız türeviyle bu korelasyon/eğimle uyuşuyorsa "güvenilir" sayılır
+    val phoneTrustR: Double = 0.6, val phoneTrustSlopeLo: Double = 0.6, val phoneTrustSlopeHi: Double = 1.6,
+    val phoneTrustMinN: Int = 40,
     val overRevRpm: Double = 3500.0,
     val lugRpm: Double = 1300.0, val lugLoad: Double = 70.0, val lugMinGear: Int = 3, val lugMinS: Double = 1.0,
     val idealShiftLo: Double = 2000.0, val idealShiftHi: Double = 2500.0,
@@ -25,7 +37,13 @@ data class ScoreCfg(
     val steepUphill: Double = 6.0, val midUphill: Double = 3.0,       // sert hızlanma cezası azalır
     val lugUphillGrade: Double = 4.0, val lugUphillRpm: Double = 1500.0, val lugUphillMinGear: Int = 4,
     val descentGrade: Double = -3.0, val descentMinM: Double = 500.0, val descentBrakeShare: Double = 0.25,
-    val descentBrakeMs2: Double = -0.6,
+    // inişte fren: araç gerçekten yavaşlıyor (≤ descentBrakeMs2) VE toplam geciktirme (yavaşlama + g·eğim) motor
+    // freni + yuvarlanma/hava direncinin sağlayabileceğinden büyük (≥ descentBrakeEffortMs2). 1.6 dizelde motor
+    // freni + dirençler 50 km/s'de 3. viteste ~0,8, 2. viteste ~1,2 m/s² verir; üstü fren pedalıdır.
+    val descentBrakeMs2: Double = -0.4, val descentBrakeEffortMs2: Double = 1.3,
+    // sert frende "iniş" etiketi: olay çevresinde (±descentTagPadM) yükseklik-mesafe eğimi ≤ descentTagGrade
+    // (GPS yüksekliği gürültülü: kısa pencere düz yolda %-3'ü kolayca gösterir)
+    val descentTagPadM: Double = 150.0, val descentTagGrade: Double = -4.0,
     val cornerG: Double = 0.35,
     // viraj: sürekli olmalı (2 Hz'de en az 2 ardışık örnek, ≈1 sn kapsama), dikey darbeyle çakışmamalı,
     // GPS yönü varsa olay çevresinde (±cornerHeadingWinS) en az cornerHeadingDeg derece dönüş olmalı
@@ -100,20 +118,211 @@ fun distanceKm(S: List<Sample>, cfg: ScoreCfg = DEFAULT_CFG): Double {
     return sum
 }
 
-/** Her örnek için ivme (m/s²): >= accelWindowS geriye bakan fark. */
+/**
+ * Hız kaynağı: 0 yok, 1 OBD, 2 GPS (Engine OBD hızı yoksa GPS hızını yazar; o zaman ikisi birebir eşittir),
+ * 3 belirsiz (dururken ikisi de 0).
+ */
+private fun speedSrc(s: Sample): Int {
+    val v = s.speed ?: return 0
+    val g = s.gpsSpeed
+    return if (g != null && abs(v - g) < 1e-6) (if (v < 1.0) 3 else 2) else 1
+}
+
+/**
+ * Her örnek için güvenilir boylamasına ivme (m/s²), hız ölçümünden:
+ *  - Hız ölçüm döngüsünden gelen değer bayatsa (OBD zaman aşımı, GPS kesintisi) Engine son değeri birkaç sn tekrarlar,
+ *    sonra yeni değer bir sıçramayla gelir. Basit "1 sn geriye fark" bu sıçramayı 1 sn'ye sıkıştırıp yumuşak bir
+ *    frenlemeyi (-1,2 m/s²) "sert fren" (-3,6 m/s²) gösteriyordu. Burada tekrarlanan değerler atlanır: her değer ilk
+ *    göründüğü an bir "çapa" olur ve hız çapalar arasında doğrusal kabul edilir (tutma + sıçrama = gerçek ortalama eğim).
+ *  - OBD↔GPS kaynak geçişi, > maxDt boşluk ve fiziksel olmayan adım (> maxPlausibleMs2) türevi böler.
+ *  - Tek noktalık ters yönlü sıçrama (GPS yansıması) atılır.
+ * Sonuç, [accelWindowS] sn'lik geriye bakan ortalama ivmedir; hesaplanamayan örnekler null.
+ */
 fun accelerations(S: List<Sample>, cfg: ScoreCfg = DEFAULT_CFG): Array<Double?> {
-    val acc = arrayOfNulls<Double>(S.size)
-    var j = 0
-    for (i in S.indices) {
-        val si = S[i].speed ?: continue
-        while (j + 1 < i && S[i].t - S[j + 1].t >= cfg.accelWindowS) j++
-        val sj = S[j].speed
-        if (j < i && sj != null) {
-            val dt = S[i].t - S[j].t
-            if (dt >= cfg.accelWindowS * 0.8 && dt <= cfg.maxDt) acc[i] = (si - sj) / 3.6 / dt
+    val n = S.size
+    val acc = arrayOfNulls<Double>(n)
+    var i = 0
+    while (i < n) {
+        if (S[i].speed == null) { i++; continue }
+        var src = speedSrc(S[i])
+        var k = i
+        while (k + 1 < n && S[k + 1].speed != null && S[k + 1].t - S[k].t <= cfg.maxDt) {
+            val s2 = speedSrc(S[k + 1])
+            if (s2 != 3 && src != 3 && s2 != src) break
+            if (src == 3) src = s2
+            k++
         }
+        segmentAccel(S, i, k, if (src == 2) cfg.gpsHoldS else cfg.obdHoldS, cfg, acc)
+        i = k + 1
     }
     return acc
+}
+
+private fun segmentAccel(S: List<Sample>, a: Int, b: Int, holdS: Double, cfg: ScoreCfg, acc: Array<Double?>) {
+    // çapalar: eşit değer dizisinin ilk örneği (kısa tekrar bayat olabilir: değişim diziye yayılır). Dizi [holdS]'den
+    // uzunsa değer gerçekten sabitti, son örneği de çapadır; ama son [holdS] sn'si yine bayat tekrar olabilir.
+    val at = ArrayList<Double>(); val av = ArrayList<Double>(); val ai = ArrayList<Int>()
+    val stale = ArrayList<Triple<Int, Double, Int>>()     // (uzun dizinin son çapası, en erken değişim anı, örneği)
+    var r = a
+    while (r <= b) {
+        var l = r
+        while (l + 1 <= b && S[l + 1].speed == S[r].speed) l++
+        val v = S[r].speed!! / 3.6
+        at.add(S[r].t); av.add(v); ai.add(r)
+        if (S[l].t - S[r].t > holdS) {
+            val te = S[l].t - holdS
+            var ie = l; while (ie > r && S[ie].t > te) ie--
+            stale.add(Triple(at.size, te, ie))
+            at.add(S[l].t); av.add(v); ai.add(l)
+        }
+        r = l + 1
+    }
+    // uzun sabit diziden sonra TEK büyük adım (devamı aynı yönde dik değil): tutma + sıçrama ile ayırt edilemez,
+    // değişim bayat olabilecek aralığa yayılır. Ardından dik adımlar sürüyorsa (seyirden sert frene) çapa kalır.
+    fun slope(k: Int) = (av[k + 1] - av[k]) / max(at[k + 1] - at[k], 1e-3)
+    for ((k, te, ie) in stale.asReversed()) {
+        if (k + 1 >= at.size) continue
+        val s1 = slope(k)
+        if (abs(s1) < cfg.jumpMs2) continue
+        if (k + 2 < at.size && slope(k + 1) * Math.signum(s1) >= 0.5 * abs(s1)) continue
+        if (te <= at[k - 1] + 1e-6) { at.removeAt(k); av.removeAt(k); ai.removeAt(k) }
+        else { at[k] = te; ai[k] = ie }
+    }
+    // tek noktalık ters yönlü sıçramalar
+    var m = 1
+    while (m < at.size - 1) {
+        val s1 = (av[m] - av[m - 1]) / max(at[m] - at[m - 1], 1e-3)
+        val s2 = (av[m + 1] - av[m]) / max(at[m + 1] - at[m], 1e-3)
+        if (s1 * s2 < 0 && abs(s1) >= cfg.spikeMs2 && abs(s2) >= cfg.spikeMs2) {
+            at.removeAt(m); av.removeAt(m); ai.removeAt(m)
+            if (m > 1) m--
+        } else m++
+    }
+    // fiziksel olmayan adımda böl, her parçada pencere türevi
+    var p0 = 0
+    for (q in 0 until at.size) {
+        val last = q == at.size - 1
+        val brk = !last && abs((av[q + 1] - av[q]) / max(at[q + 1] - at[q], 1e-3)) > cfg.maxPlausibleMs2
+        if (!last && !brk) continue
+        val i0 = ai[p0]; val i1 = if (last) b else ai[q + 1] - 1
+        fun u(t: Double): Double {
+            if (t <= at[p0]) return av[p0]
+            if (t >= at[q]) return av[q]
+            var lo = p0; var hi = q
+            while (hi - lo > 1) { val mid = (lo + hi) / 2; if (at[mid] <= t) lo = mid else hi = mid }
+            return av[lo] + (av[hi] - av[lo]) * (t - at[lo]) / (at[hi] - at[lo])
+        }
+        val w = cfg.accelWindowS
+        for (x in i0..i1) {
+            val t = S[x].t
+            if (t - w < at[p0] - 1e-9) continue
+            acc[x] = (u(t) - u(t - w)) / w
+        }
+        p0 = q + 1
+    }
+}
+
+/** Telefon boylamasına ivmesinin (m/s²) ~[winS] sn'lik ortalaması (örnek başına ölçüm aralığı ortalaması gelir). */
+private fun phoneMean(S: List<Sample>, winS: Double): DoubleArray {
+    val out = DoubleArray(S.size) { Double.NaN }
+    for (i in S.indices) {
+        var sum = 0.0; var c = 0; var j = i
+        while (j >= 0 && S[i].t - S[j].t < winS) { S[j].gLong?.let { sum += it * VehicleFrame.G; c++ }; j-- }
+        if (S[i].gLong != null && c > 0) out[i] = sum / c
+    }
+    return out
+}
+
+/**
+ * Telefon ivmeölçeri bu sürüşte hız türeviyle uyuşuyor mu? (ileri eksen doğru öğrenilmiş, montaj sağlam, yerçekimi
+ * süzgeci ivmeyi bastırmıyor). 0..2 örnek gecikmeyle (GPS hızı gecikir) en iyi korelasyon; yeterli veri yoksa null.
+ */
+fun phoneTrust(S: List<Sample>, acc: Array<Double?>, gl: DoubleArray, cfg: ScoreCfg = DEFAULT_CFG): Boolean? {
+    var best: Boolean? = null
+    for (lag in 0..2) {
+        var n = 0; var sx = 0.0; var sy = 0.0; var sxx = 0.0; var syy = 0.0; var sxy = 0.0
+        for (i in 0 until S.size - lag) {
+            val x = acc[i] ?: continue
+            val y = gl[i + lag]
+            if (y.isNaN() || (S[i].speed ?: 0.0) < 10) continue
+            n++; sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y
+        }
+        if (n < cfg.phoneTrustMinN) continue
+        val vx = sxx - sx * sx / n; val vy = syy - sy * sy / n; val cxy = sxy - sx * sy / n
+        if (vx / n < 0.25 * 0.25 || vy <= 1e-9) continue       // yeterli hızlanma/frenleme yok: karar verilemez
+        val rr = cxy / kotlin.math.sqrt(vx * vy); val slope = cxy / vx
+        val ok = rr >= cfg.phoneTrustR && slope in cfg.phoneTrustSlopeLo..cfg.phoneTrustSlopeHi
+        if (ok) return true
+        best = false
+    }
+    return best
+}
+
+/** [a]..[b] çevresinde (±[padM] m) yükseklik-mesafe doğrusal regresyonuyla eğim (%); yeterli veri yoksa null. */
+fun spanGrade(S: List<Sample>, a: Int, b: Int, padM: Double): Double? {
+    val d0 = S[a].dist - padM; val d1 = S[b].dist + padM
+    var lo = a; while (lo > 0 && S[lo - 1].dist >= d0) lo--
+    var hi = b; while (hi < S.size - 1 && S[hi + 1].dist <= d1) hi++
+    var n = 0; var sx = 0.0; var sy = 0.0; var sxx = 0.0; var sxy = 0.0
+    var dmin = Double.MAX_VALUE; var dmax = -Double.MAX_VALUE
+    for (x in lo..hi) {
+        val al = S[x].alt ?: continue
+        val d = S[x].dist
+        n++; sx += d; sy += al; sxx += d * d; sxy += d * al
+        dmin = min(dmin, d); dmax = max(dmax, d)
+    }
+    if (n < 5 || dmax - dmin < padM) return null
+    val vx = sxx - sx * sx / n
+    if (vx <= 1e-9) return null
+    return (sxy - sx * sy / n) / vx * 100
+}
+
+private class LongEv(val a: Int, val b: Int, val pk: Double, val weight: Double, val confirmed: Boolean, val phoneOnly: Boolean)
+
+/**
+ * Sert boylamasına olaylar ([sign] +1 hızlanma, -1 frenleme; [thr] pozitif eşik büyüklüğü). İki kaynak:
+ * hız türevi ([acc]) ve telefon ivmeölçeri ([gl], ~1 sn ortalama). Olay, kaynaklardan birinde en az harshMinS
+ * süren eşik aşımıyla başlar; diğer kaynak olay çevresinde (±1 sn) değerlendirilir:
+ *  - Diğeri de eşiğin confirmK katına ulaştı: doğrulanmış (ağırlık 1).
+ *  - Yalnız hız türevi: telefon bu sürüşte güvenilirse ve aynı anda açıkça yumuşak diyorsa (eşiğin rejectK katından
+ *    az) olay yok: ölçüm hatasıdır, yolcunun hissettiği bir yavaşlama değil. Aksi hâlde ivmeölçer varsa ağırlık 0,5.
+ *  - Yalnız ivmeölçer: hız türevi o anda geçerli ve açıkça yumuşaksa olay yok (montaj sarsıntısı/darbe). Hız
+ *    türevi yoksa güvenilir ivmeölçer tek başına yeter (1), değilse 0,5.
+ */
+private fun longEvents(S: List<Sample>, acc: Array<Double?>, gl: DoubleArray, trusted: Boolean?, hasAccel: Boolean,
+                       sign: Double, thr: (Int) -> Double, cfg: ScoreCfg): List<LongEv> {
+    val n = S.size
+    val vRaw = BooleanArray(n) { i -> acc[i]?.let { sign * it > thr(i) } ?: false }
+    val pRaw = BooleanArray(n) { i -> !gl[i].isNaN() && sign * gl[i] > thr(i) && (S[i].speed ?: 0.0) > 3 }
+    val vF = sustained(S, vRaw, cfg.harshMinS, cfg.harshMinSamples)
+    val pF = sustained(S, pRaw, cfg.harshMinS, cfg.harshMinSamples)
+    val out = ArrayList<LongEv>()
+    for (e in episodes(S, BooleanArray(n) { vF[it] || pF[it] }, 0.0, cfg.cooldownS)) {
+        val vHit = (e.a..e.b).any { vF[it] }; val pHit = (e.a..e.b).any { pF[it] }
+        var lo = e.a; while (lo > 0 && S[e.a].t - S[lo - 1].t <= 1.0) lo--
+        var hi = e.b; while (hi < n - 1 && S[hi + 1].t - S[e.b].t <= 1.0) hi++
+        var vMax = Double.NEGATIVE_INFINITY; var pMax = Double.NEGATIVE_INFINITY
+        for (x in lo..hi) {
+            acc[x]?.let { vMax = max(vMax, sign * it) }
+            if (!gl[x].isNaN()) pMax = max(pMax, sign * gl[x])
+        }
+        val vAvail = vMax > Double.NEGATIVE_INFINITY; val pAvail = pMax > Double.NEGATIVE_INFINITY
+        val thrE = (e.a..e.b).minOf { thr(it) }
+        when {
+            vHit && pAvail && pMax >= thrE * cfg.confirmK -> out.add(LongEv(e.a, e.b, sign * vMax, 1.0, true, false))
+            vHit -> {
+                if (pAvail && trusted == true && pMax < thrE * cfg.rejectK) continue
+                out.add(LongEv(e.a, e.b, sign * vMax, if (hasAccel) 0.5 else 1.0, false, false))
+            }
+            pHit && vAvail && vMax >= thrE * cfg.confirmK -> out.add(LongEv(e.a, e.b, sign * vMax, 1.0, true, false))
+            else -> {
+                if (vAvail && vMax < thrE * cfg.rejectK) continue
+                val w = if (!vAvail && trusted == true) 1.0 else 0.5
+                out.add(LongEv(e.a, e.b, sign * pMax, w, false, true))
+            }
+        }
+    }
+    return out
 }
 
 class Episode(val a: Int, val b: Int)
@@ -206,48 +415,34 @@ fun analyze(input: List<Sample>, cfg: ScoreCfg = DEFAULT_CFG, t0In: Double? = nu
     fun gradeAt(i: Int) = S[i].grade ?: 0.0
 
     val acc = accelerations(S, cfg)
-    val gl = DoubleArray(n) { i -> S[i].gLong?.let { it * VehicleFrame.G } ?: Double.NaN }
+    val gl = phoneMean(S, cfg.accelWindowS)               // g -> m/s², ~1 sn ortalama
     val hasAccel = S.any { it.gLong != null }
     val hasLat = S.any { it.gLat != null }
+    val trusted = if (hasAccel) phoneTrust(S, acc, gl, cfg) else null
 
     // --- sert hızlanma (eğim eşiği + ivmeölçer doğrulaması)
     fun accThr(i: Int) = cfg.harshAccelMs2 + 0.03 * max(0.0, gradeAt(i))
-    val aFlags = BooleanArray(n) { i ->
-        val a = acc[i]; val g = gl[i]
-        (a != null && a > accThr(i)) || (!g.isNaN() && g > accThr(i) && (S[i].speed ?: 0.0) > 3)
-    }
-    for (e in episodes(S, aFlags, 0.0, cfg.cooldownS)) {
-        var pk = 0.0; var accelHit = false
-        for (x in e.a..e.b) {
-            val v = max(acc[x] ?: 0.0, if (gl[x].isNaN()) 0.0 else gl[x])
-            pk = max(pk, v)
-            if (!gl[x].isNaN() && gl[x] > accThr(x)) accelHit = true
-        }
-        var w = 1.0
-        if (hasAccel && !accelHit) w *= 0.5            // yalnızca hız türevi: ivmeölçer doğrulamadı
+    for (e in longEvents(S, acc, gl, trusted, hasAccel, 1.0, { accThr(it) }, cfg)) {
+        var w = e.weight
         val g0 = (e.a..e.b).maxOf { gradeAt(it) }
         w *= if (g0 >= cfg.steepUphill) 0.5 else if (g0 >= cfg.midUphill) 0.75 else 1.0
-        val tag = (if (accelHit) " (ivmeölçerle doğrulandı)" else "") + (if (g0 >= cfg.midUphill) ", %${tr1(g0, 0)} yokuş" else "")
-        add("harsh_accel", e.a, pk, "m/s²", "${tr1(pk)} m/s² ivmelenme$tag", weight = w)
+        val tag = (if (e.confirmed) " (ivmeölçerle doğrulandı)" else if (e.phoneOnly) " (ivmeölçer)" else "") +
+            (if (g0 >= cfg.midUphill) ", %${tr1(g0, 0)} yokuş" else "")
+        add("harsh_accel", e.a, e.pk, "m/s²", "${tr1(e.pk)} m/s² ivmelenme$tag", weight = w)
     }
 
-    // --- sert frenleme
-    val bFlags = BooleanArray(n) { i ->
-        val a = acc[i]; val g = gl[i]
-        (a != null && a < cfg.harshBrakeMs2) || (!g.isNaN() && g < cfg.harshBrakeMs2 && (S[i].speed ?: 0.0) > 3)
-    }
-    for (e in episodes(S, bFlags, 0.0, cfg.cooldownS)) {
-        var pk = 0.0; var accelHit = false
-        for (x in e.a..e.b) {
-            pk = min(pk, min(acc[x] ?: 0.0, if (gl[x].isNaN()) 0.0 else gl[x]))
-            if (!gl[x].isNaN() && gl[x] < cfg.harshBrakeMs2) accelHit = true
-        }
-        var w = 1.0
-        if (hasAccel && !accelHit) w *= 0.5
-        val gMin = (e.a..e.b).minOf { gradeAt(it) }
-        val tag = (if (accelHit) " (ivmeölçerle doğrulandı)" else "") +
-            (if (gMin <= cfg.descentGrade) ", iniş: motor freni önerilir" else "")
-        add("harsh_brake", e.a, pk, "m/s²", "${tr1(pk)} m/s² yavaşlama$tag", weight = w)
+    // --- sert frenleme: hissedilen (ölçülen) yavaşlama. İnişte fren gücü yavaşlama + g·eğim kadardır ama "sert fren"
+    // yolcunun hissettiği ve trafiği okuyamamanın göstergesi olan yavaşlamadır; eğim eşiği değiştirmez.
+    val brThr = -cfg.harshBrakeMs2
+    for (e in longEvents(S, acc, gl, trusted, hasAccel, -1.0, { brThr }, cfg)) {
+        // iniş etiketi: olayın kendisi güçlü (ağırlık 1) ve olay boyunca + çevresinde gerçekten iniş var
+        val sg = spanGrade(S, e.a, e.b, cfg.descentTagPadM)
+        val med = (e.a..e.b).mapNotNull { S[it].grade }.sorted().let { if (it.isEmpty()) null else it[it.size / 2] }
+        val onDescent = e.weight >= 1.0 && sg != null && med != null && sg <= cfg.descentTagGrade && med <= cfg.descentGrade
+        val tag = (if (e.confirmed) " (ivmeölçerle doğrulandı)" else if (e.phoneOnly) " (ivmeölçer)" else "") +
+            (if (onDescent) ", iniş: motor freni önerilir" else "")
+        add("harsh_brake", e.a, e.pk, "m/s²", "${tr1(e.pk)} m/s² yavaşlama$tag", weight = e.weight,
+            avgGrade = if (onDescent) sg!! else 0.0)
     }
 
     // --- yüksek devir
@@ -373,18 +568,21 @@ fun analyze(input: List<Sample>, cfg: ScoreCfg = DEFAULT_CFG, t0In: Double? = nu
     val descents = ArrayList<Triple<Int, Int, Double>>()   // (a, b, uzunluk m)
     for (e in episodes(S, BooleanArray(n) { (S[it].grade ?: 0.0) < cfg.descentGrade }, 0.0, 10.0)) {
         val len = S[e.b].dist - S[e.a].dist
-        if (len >= cfg.descentMinM) descents.add(Triple(e.a, e.b, len))
+        // GPS yüksekliği gürültülü: 50 m pencereli eğim düzde de "iniş" gösterebilir; bütün parçanın eğimi de iniş olmalı
+        val sg = spanGrade(S, e.a, e.b, 0.0)
+        if (len >= cfg.descentMinM && sg != null && sg <= cfg.descentGrade) descents.add(Triple(e.a, e.b, len))
     }
     for ((a, b, len) in descents) {
-        var tot = 0; var br = 0; var gs = 0.0
+        val avgG = spanGrade(S, a, b, 0.0) ?: 0.0
+        // eğimin araca etkisi (m/s², ileri yönde): inişte aracı hızlandırır; motor freni + dirençler bunu karşılar
+        val slopeA = -VehicleFrame.G * avgG / 100
+        var tot = 0; var br = 0
         for (x in a..b) {
             if ((S[x].speed ?: 0.0) < 10) continue
+            val v = acc[x] ?: (if (trusted == true && !gl[x].isNaN()) gl[x] else null) ?: continue
             tot++
-            gs += gradeAt(x)
-            val v = if (!gl[x].isNaN()) gl[x] else acc[x]
-            if (v != null && v < cfg.descentBrakeMs2) br++
+            if (v <= cfg.descentBrakeMs2 && -v + slopeA >= cfg.descentBrakeEffortMs2) br++
         }
-        val avgG = if (tot > 0) gs / tot else 0.0
         if (len / 1000 > metrics.longestDescentKm) { metrics.longestDescentKm = len / 1000; metrics.longestDescentGrade = avgG }
         if (tot > 5 && br.toDouble() / tot >= cfg.descentBrakeShare) {
             add("descent_brake", a, br.toDouble() / tot * 100, "%",

@@ -150,6 +150,38 @@ class TerrainTest {
         assertEquals(4.0 / g, la!!, 1e-3)
     }
 
+    @Test fun vehicleFrameOnDescentWithTiltedMountAndNoise() {
+        // Telefon eğik montajlı (aşağı = (0,.5,.866)); düzde kalibre edilir. Sonra %-8 inişte araç burnu 4,6° aşağıda
+        // (yerçekimi araç ekseninde ileri bileşen kazanır), titreşim gürültüsü ve çukur darbeleri var.
+        val d = doubleArrayOf(0.0, 0.5, 0.8660254)
+        val f = doubleArrayOf(1.0, 0.0, 0.0)
+        val g = 9.80665
+        val rnd = java.util.Random(3)
+        val vf = VehicleFrame()
+        fun feed(af: Double, n: Int, pitch: Double = 0.0, noise: Double = 0.0, bumpEvery: Int = 0) {
+            val c = Math.cos(pitch); val s = Math.sin(pitch)
+            val down = DoubleArray(3) { c * d[it] + s * f[it] }
+            repeat(n) { k ->
+                val bump = if (bumpEvery > 0 && k % bumpEvery == 0) 9.0 else 0.0     // dikey darbe (araç ekseni)
+                val lin = DoubleArray(3) { af * f[it] + bump * d[it] + noise * rnd.nextGaussian() }
+                vf.onAccel(lin[0], lin[1], lin[2], down[0] * g, down[1] * g, down[2] * g)
+            }
+        }
+        var v = 6.0; var t = 0.0
+        for (k in 0 until 4) { feed(1.5, 50); v += 1.5; t += 1; vf.onSpeed(t, v, 90.0) }
+        for (k in 0 until 3) { feed(-1.5, 50); v -= 1.5; t += 1; vf.onSpeed(t, v, 90.0) }
+        assertTrue(vf.calibrated)
+        vf.takeTick()
+        val th = Math.atan(0.08)
+        // sabit hızla iniş: boyuna ≈ 0 (eğim yerçekimi sızmaz), gürültü + darbelerle bile
+        val ticks = (0 until 40).map { feed(0.0, 25, th, 0.4, bumpEvery = 12); vf.takeTick().long!! }
+        assertEquals(0.0, ticks.average(), 0.01)
+        assertTrue("en kötü ${ticks.minOrNull()}", ticks.all { Math.abs(it) < 0.08 })       // < 0,8 m/s²
+        // inişte orta fren (-2 m/s², yol boyunca): yatay bileşen ≈ -2·cos²θ, sert eşiğin (-3,5) çok üstünde
+        feed(-2.0, 25, th, 0.4)
+        assertEquals(-2.0 * Math.cos(th) * Math.cos(th) / g, vf.takeTick().long!!, 0.02)
+    }
+
     @Test fun vehicleFrameNotCalibratedInCorners() {
         val vf = VehicleFrame()
         var t = 0.0; var b = 0.0

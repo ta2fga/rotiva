@@ -696,6 +696,55 @@ class ScoringTest(unittest.TestCase):
         self.assertGreater(r["metrics"]["idle_share"], 0.9)
         self.assertLess(r["subs"]["Rölanti"], 60)
 
+    @staticmethod
+    def _moderate(t):
+        """-1,5 m/s² ile 3 sn yavaşlama, sonra eski hıza dönüş (her 20 sn)."""
+        p = t % 20
+        if p < 5:
+            return 60.0
+        if p < 8:
+            return 60 - (p - 5) * 1.5 * 3.6
+        if p < 12:
+            return 43.8
+        return 43.8 + (p - 12) / 8 * 16.2
+
+    def _samples(self, f, seconds=200, hz=2.0):
+        out, t = [], 0.0
+        while t <= seconds:
+            v = f(t)
+            out.append(Sample(T0 + t, 2000, None if v is None else float(round(v)), 40, 85, None, None, 3))
+            t += 1 / hz
+        return out
+
+    def test_stale_speed_then_jump_is_not_harsh_brake(self):
+        """Okuma döngüsü takılınca hız 2,5 sn aynı kalıp tek adımda gelir (gerçek -1,5 m/s²): sert fren değil
+        (Android ScoringTest.staleHeldSpeedThenJumpOnDescentIsNotHarsh ile aynı)."""
+        S = self._samples(lambda t: 60.0 if 5.0 <= t % 20 <= 7.5 else self._moderate(t))
+        naive = scoring.CONFIG["harsh_brake_ms2"]
+        self.assertTrue(any(b.speed - a.speed < naive * 3.6 for a, b in zip(S, S[2:])))   # eski 1 sn farkı tetiklenirdi
+        self.assertNotIn("harsh_brake", [e["type"] for e in scoring.analyze(S)["events"]])
+
+    def test_moderate_braking_not_harsh_and_true_hard_brake_detected(self):
+        for peak in (1.5, 2.5, 3.0):
+            def f(t, peak=peak):
+                p = t % 20
+                if p < 5:
+                    return 65.0
+                if p < 8:
+                    return 65 - (p - 5) * peak * 3.6
+                return 65 - 3 * peak * 3.6 if p < 12 else 65 - 3 * peak * 3.6 + (p - 12) / 8 * 3 * peak * 3.6
+            self.assertNotIn("harsh_brake", [e["type"] for e in scoring.analyze(self._samples(f))["events"]], peak)
+        hard = self._samples(lambda t: 70.0 if t < 60 else (70 - (t - 60) * 18 if t < 61.5 else 43.0), 150)
+        ev = [e for e in scoring.analyze(hard)["events"] if e["type"] == "harsh_brake"]
+        self.assertEqual(len(ev), 1)
+        self.assertLessEqual(ev[0]["value"], -4.0)
+
+    def test_single_sample_speed_spike_is_not_harsh(self):
+        S = self._samples(lambda t: 50.0 + (14.0 if t == 80.0 else 0.0), 150)
+        types = [e["type"] for e in scoring.analyze(S)["events"]]
+        self.assertNotIn("harsh_brake", types)
+        self.assertNotIn("harsh_accel", types)
+
     def test_thresholds_in_config(self):
         cfg = dict(scoring.CONFIG, over_rev_rpm=9000, harsh_accel_ms2=99, harsh_brake_ms2=-99)
         S, _ = build_samples(1)

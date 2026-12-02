@@ -10,8 +10,12 @@ from .gear import detect_shifts
 # Tüm eşikler tek yerde (dizel 1.6 HDi 92 bg)
 CONFIG = dict(
     harsh_accel_ms2=2.5,        # 1 sn boyunca sürdürülen ivmelenme
-    harsh_brake_ms2=-3.0,
+    harsh_brake_ms2=-3.5,       # hissedilen yavaşlama ≈ 0,36 g (Android ScoreCfg ile aynı)
     accel_window_s=1.0,
+    harsh_min_s=1.0, harsh_min_samples=2,     # 1 sn'lik ortalama ivme en az bu kadar eşik ötesinde kalmalı
+    # hız türevi güvenilirliği: son iyi değer en çok obd_hold_s sn tekrarlanır (bayat); > max_plausible_ms2 adım
+    # fiziksel değil; ±spike_ms2'yi aşan tek noktalık ters yönlü sıçrama atılır
+    obd_hold_s=2.5, max_plausible_ms2=10.0, spike_ms2=3.0, jump_ms2=2.0,
     over_rev_rpm=3500,
     lug_rpm=1300, lug_load=70, lug_min_gear=3, lug_min_s=1.0,
     ideal_shift=(2000, 2500), late_shift_rpm=2800, early_shift_rpm=1500,
@@ -63,19 +67,118 @@ def distance_km(S, cfg=CONFIG) -> float:
 
 
 def accelerations(S, cfg=CONFIG) -> list:
-    """Her örnek için ivme (m/s²): >= accel_window_s geriye bakan fark."""
-    acc = [None] * len(S)
-    j = 0
-    for i in range(len(S)):
+    """Her örnek için güvenilir ivme (m/s²): accel_window_s sn'lik geriye bakan ortalama (Android Scoring.kt ile aynı).
+
+    Okuma döngüsü takılınca son değer birkaç sn tekrarlanır, sonra yeni değer bir sıçramayla gelir; basit "1 sn
+    geriye fark" bunu sert fren/hızlanma sanıyordu. Tekrarlanan değerler atlanır (her değer ilk göründüğü an bir
+    çapa; hız çapalar arasında doğrusal), > max_dt boşluk ve fiziksel olmayan adım türevi böler, tek noktalık ters
+    yönlü sıçrama atılır. Hesaplanamayan örnekler None."""
+    n = len(S)
+    acc = [None] * n
+    i = 0
+    while i < n:
         if S[i].speed is None:
+            i += 1
             continue
-        while j + 1 < i and S[i].t - S[j + 1].t >= cfg["accel_window_s"]:
-            j += 1
-        if j < i and S[j].speed is not None:
-            dt = S[i].t - S[j].t
-            if cfg["accel_window_s"] * 0.8 <= dt <= cfg["max_dt"]:
-                acc[i] = (S[i].speed - S[j].speed) / 3.6 / dt
+        k = i
+        while k + 1 < n and S[k + 1].speed is not None and S[k + 1].t - S[k].t <= cfg["max_dt"]:
+            k += 1
+        _segment_accel(S, i, k, cfg["obd_hold_s"], cfg, acc)
+        i = k + 1
     return acc
+
+
+def _segment_accel(S, a, b, hold_s, cfg, acc):
+    # çapalar: eşit değer dizisinin ilk örneği (kısa tekrar bayat olabilir: değişim diziye yayılır). Dizi hold_s'den
+    # uzunsa değer gerçekten sabitti, son örneği de çapadır; ama son hold_s sn'si yine bayat tekrar olabilir.
+    at, av, ai, stale = [], [], [], []
+    r = a
+    while r <= b:
+        l = r
+        while l + 1 <= b and S[l + 1].speed == S[r].speed:
+            l += 1
+        v = S[r].speed / 3.6
+        at.append(S[r].t); av.append(v); ai.append(r)
+        if S[l].t - S[r].t > hold_s:
+            te = S[l].t - hold_s
+            ie = l
+            while ie > r and S[ie].t > te:
+                ie -= 1
+            stale.append((len(at), te, ie))
+            at.append(S[l].t); av.append(v); ai.append(l)
+        r = l + 1
+
+    def slope(k):
+        return (av[k + 1] - av[k]) / max(at[k + 1] - at[k], 1e-3)
+    # uzun sabit diziden sonra TEK büyük adım: tutma + sıçrama ile ayırt edilemez, bayat olabilecek aralığa yayılır
+    for k, te, ie in reversed(stale):
+        if k + 1 >= len(at):
+            continue
+        s1 = slope(k)
+        if abs(s1) < cfg["jump_ms2"]:
+            continue
+        if k + 2 < len(at) and slope(k + 1) * (1 if s1 > 0 else -1) >= 0.5 * abs(s1):
+            continue
+        if te <= at[k - 1] + 1e-6:
+            del at[k], av[k], ai[k]
+        else:
+            at[k], ai[k] = te, ie
+    m = 1
+    while m < len(at) - 1:
+        s1 = (av[m] - av[m - 1]) / max(at[m] - at[m - 1], 1e-3)
+        s2 = (av[m + 1] - av[m]) / max(at[m + 1] - at[m], 1e-3)
+        if s1 * s2 < 0 and abs(s1) >= cfg["spike_ms2"] and abs(s2) >= cfg["spike_ms2"]:
+            del at[m], av[m], ai[m]
+            if m > 1:
+                m -= 1
+        else:
+            m += 1
+    w = cfg["accel_window_s"]
+    p0 = 0
+    for q in range(len(at)):
+        last = q == len(at) - 1
+        brk = not last and abs((av[q + 1] - av[q]) / max(at[q + 1] - at[q], 1e-3)) > cfg["max_plausible_ms2"]
+        if not last and not brk:
+            continue
+        i0, i1 = ai[p0], (b if last else ai[q + 1] - 1)
+
+        def u(t, p0=p0, q=q):
+            if t <= at[p0]:
+                return av[p0]
+            if t >= at[q]:
+                return av[q]
+            lo, hi = p0, q
+            while hi - lo > 1:
+                mid = (lo + hi) // 2
+                if at[mid] <= t:
+                    lo = mid
+                else:
+                    hi = mid
+            return av[lo] + (av[hi] - av[lo]) * (t - at[lo]) / (at[hi] - at[lo])
+        for x in range(i0, i1 + 1):
+            t = S[x].t
+            if t - w < at[p0] - 1e-9:
+                continue
+            acc[x] = (u(t) - u(t - w)) / w
+        p0 = q + 1
+
+
+def _sustained(S, flags, min_s, min_samples):
+    """Yalnızca en az min_samples ardışık ve min_s kapsamalı bayrak dizilerini bırakır (tek örneklik sıçrama elenir)."""
+    gaps = sorted(b.t - a.t for a, b in zip(S, S[1:]) if b.t > a.t)
+    step = gaps[len(gaps) // 2] if gaps else 0.5
+    out, i, n = [False] * len(flags), 0, len(flags)
+    while i < n:
+        if not flags[i]:
+            i += 1
+            continue
+        k = i
+        while k + 1 < n and flags[k + 1]:
+            k += 1
+        if k - i + 1 >= min_samples and S[k].t - S[i].t + step >= min_s - 1e-9:
+            out[i:k + 1] = [True] * (k - i + 1)
+        i = k + 1
+    return out
 
 
 def _episodes(S, flags, vals, min_dur=0.0, cooldown=3.0):
@@ -121,11 +224,14 @@ def analyze(S: list, cfg: dict = None, t0: float = None) -> dict:
                        value=round(value, 1), unit=unit, text=text, dur=round(dur_s, 1)))
 
     acc = accelerations(S, cfg)
-    for a, b, seg in _episodes(S, [x is not None and x > cfg["harsh_accel_ms2"] for x in acc], acc,
+
+    def sust(flags):
+        return _sustained(S, flags, cfg["harsh_min_s"], cfg["harsh_min_samples"])
+    for a, b, seg in _episodes(S, sust([x is not None and x > cfg["harsh_accel_ms2"] for x in acc]), acc,
                                cooldown=cfg["cooldown_s"]):
         pk = max(seg)
         add("harsh_accel", a, pk, "m/s²", f"{pk:.1f} m/s² ivmelenme")
-    for a, b, seg in _episodes(S, [x is not None and x < cfg["harsh_brake_ms2"] for x in acc], acc,
+    for a, b, seg in _episodes(S, sust([x is not None and x < cfg["harsh_brake_ms2"] for x in acc]), acc,
                                cooldown=cfg["cooldown_s"]):
         pk = min(seg)
         add("harsh_brake", a, pk, "m/s²", f"{pk:.1f} m/s² yavaşlama")

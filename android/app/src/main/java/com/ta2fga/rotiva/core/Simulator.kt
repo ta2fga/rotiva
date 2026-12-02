@@ -28,7 +28,7 @@ class DriveCycle(val ratios: DoubleArray = TRUE_RATIOS, val segs: List<Seg> = SE
             Seg(60.0, 20.0, 1), Seg(62.0, 40.0, 2), Seg(65.0, 58.0, 3),
             Seg(70.0, 75.0, 4), Seg(80.0, 106.0, 4),
             Seg(84.0, 106.0, 5), Seg(92.0, 112.0, 5, null, 9.0), Seg(100.0, 112.0, 5, null, 9.0),
-            Seg(104.0, 60.0, 5),
+            Seg(103.5, 60.0, 5),                                    // sert fren (~-4,1 m/s²)
             Seg(110.0, 46.0, 5, 82.0), Seg(116.0, 58.0, 5, 82.0),
             Seg(126.0, 0.0, 0), Seg(131.0, 0.0, 0),
         )

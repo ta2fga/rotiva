@@ -41,7 +41,7 @@ class DriveCycle:
         (60, 20, 1), (62, 40, 2), (65, 58, 3),                    # sert kalkış
         (70, 75, 4), (80, 106, 4),                                # geç vites (yüksek devir)
         (84, 106, 5), (92, 112, 5, None, 9.0), (100, 112, 5, None, 9.0),   # dengesiz otoyol hızı
-        (104, 60, 5),                                             # sert frenleme
+        (103.5, 60, 5),                                           # sert frenleme (~-4,1 m/s²)
         (110, 46, 5, 82), (116, 58, 5, 82),                       # düşük devirde zorlanma (yüksek yük)
         (126, 0, 0), (131, 0, 0),
     ]

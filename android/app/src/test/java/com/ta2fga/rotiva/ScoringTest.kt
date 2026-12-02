@@ -3,6 +3,7 @@ package com.ta2fga.rotiva
 import com.ta2fga.rotiva.core.*
 import org.junit.Assert.*
 import org.junit.Test
+import kotlin.math.min
 
 class ScoringTest {
     /** 2 Hz örnekler; hız fonksiyonu km/s, eğim % sabit. */
@@ -79,8 +80,10 @@ class ScoringTest {
     }
 
     @Test fun ridingBrakesOnLongDescentIsFlagged() {
-        // -5 % eğim, ~2 km: 60 -> 40 km/s testere dişi (sürekli fren)
-        val saw: (Double) -> Double = { t -> 60 - ((t % 8) / 8) * 20 }
+        // -5 % eğim, ~2,5 km: 4 sn'de 60 -> 40 km/s fren (-1,4 m/s²; fren gücü 1,4 + 0,5 = 1,9 m/s², motor freni
+        // tek başına sağlayamaz), sonra 4 sn'de tekrar 60 (eski test anlık +20 km/s sıçrama kullanıyordu: fiziksel
+        // değil, yeni hız türevi onu ölçüm hatası sayıp böler)
+        val saw: (Double) -> Double = { t -> val p = t % 8; if (p < 4) 60 - p / 4 * 20 else 40 + (p - 4) / 4 * 20 }
         val r = analyze(build(220, -5.0, saw))
         val e = r.events.firstOrNull { it.type == "descent_brake" }
         assertNotNull(e)
@@ -94,6 +97,165 @@ class ScoringTest {
         val r = analyze(build(220, -5.0, { 50.0 }))
         assertFalse(r.events.any { it.type == "descent_brake" })
         assertTrue(r.metrics.longestDescentKm > 0.5)
+    }
+
+    // ------------------------------------------------------------------ sert fren / iniş regresyonları
+    // Kullanıcı bildirimi (dizel C-Elysée, gerçek sürüş): "hiç sert frenlemediğim hâlde inişlerde sert fren dedi ve
+    // vites küçültün dedi". Kök neden: hız okuması takılınca (OBD zaman aşımı, GPS kesintisi) Engine son değeri
+    // 2,5-4 sn tekrarlıyor, sonra yeni değer sıçramayla geliyordu; 1 sn'lik fark bunu -3..-5 m/s² gösteriyordu.
+
+    private fun rnd(seed: Long) = java.util.Random(seed)
+
+    /** Basit "1 sn geriye fark" (eski yöntem) en düşük değeri: testin gerçekten eski hatayı tetiklediğini gösterir. */
+    private fun naiveMinAcc(S: List<Sample>): Double {
+        var m = 0.0
+        for (i in S.indices) {
+            val j = (0 until i).lastOrNull { S[i].t - S[it].t >= 1.0 } ?: continue
+            val a = S[i].speed ?: continue; val b = S[j].speed ?: continue
+            m = min(m, (a - b) / 3.6 / (S[i].t - S[j].t))
+        }
+        return m
+    }
+
+    /** -1,5 m/s² ile 3 sn yavaşlama, sonra eski hıza dönüş (her 20 sn); OBD gibi tamsayı km/s. */
+    private val moderate: (Double) -> Double = { t ->
+        val p = t % 20
+        when { p < 5 -> 60.0; p < 8 -> 60 - (p - 5) * 1.5 * 3.6; p < 12 -> 43.8; else -> 43.8 + (p - 12) / 8 * 16.2 }
+    }
+
+    @Test fun constantSpeedDescentWithNoisyAccelerometerHasNoHarshBrake() {
+        val r0 = rnd(1)
+        val r = analyze(build(300, -8.0, { Math.round(60.0 + r0.nextGaussian() * 0.4).toDouble() }) { s, _ ->
+            s.gLong = -0.01 + r0.nextGaussian() * 0.04            // telefon: küçük sapma + titreşim
+        })
+        assertFalse(r.events.any { it.type == "harsh_brake" || it.type == "descent_brake" || it.type == "harsh_accel" })
+        assertTrue(coachTips(r).none { "vites küçültüp" in it.text })
+    }
+
+    @Test fun moderateBrakingOnDescentIsNotHarsh() {
+        for (peak in listOf(1.5, 2.0, 2.5, 3.0)) {
+            val f: (Double) -> Double = { t ->
+                val p = t % 20
+                when { p < 5 -> 65.0; p < 8 -> 65 - (p - 5) * peak * 3.6; p < 12 -> 65 - 3 * peak * 3.6
+                    else -> 65 - 3 * peak * 3.6 + (p - 12) / 8 * 3 * peak * 3.6 }
+            }
+            val r = analyze(build(200, -7.0, { t -> Math.round(f(t)).toDouble() }) { s, t ->
+                val p = t % 20
+                s.gLong = (if (p in 5.0..8.0) -peak else 0.0) / VehicleFrame.G
+            })
+            assertFalse("$peak m/s²", r.events.any { it.type == "harsh_brake" })
+            assertTrue(coachTips(r).none { "İnişte" in it.text })
+        }
+    }
+
+    @Test fun staleHeldSpeedThenJumpOnDescentIsNotHarsh() {
+        // OBD okuması takılır: değer 2,5 sn aynı kalır, sonra yeni değer tek adımda gelir (gerçek -1,5 m/s²)
+        val S = build(200, -6.0, { t -> Math.round(moderate(t)).toDouble() }) { s, t ->
+            val p = t % 20
+            if (p in 5.0..7.5) s.speed = 60.0                     // bayat tekrar
+        }
+        assertTrue("eski yöntem ${naiveMinAcc(S)}", naiveMinAcc(S) < -3.5)
+        val r = analyze(S)
+        assertFalse(r.events.any { it.type == "harsh_brake" })
+        assertTrue(coachTips(r).none { "vites küçültüp" in it.text })
+        // ivmeölçer de varsa (yumuşak gösteriyor) yine olay yok
+        val r2 = analyze(build(200, -6.0, { t -> Math.round(moderate(t)).toDouble() }) { s, t ->
+            val p = t % 20
+            if (p in 5.0..7.5) s.speed = 60.0
+            s.gLong = (if (p in 5.0..8.0) -1.5 else 0.0) / VehicleFrame.G
+        })
+        assertFalse(r2.events.any { it.type == "harsh_brake" })
+    }
+
+    @Test fun gpsSpeedGlitchAndDropoutOnDescentIsNotHarsh() {
+        // telefon modu: hız = GPS hızı (1 Hz, her değer iki örnek), vadide 4 sn tutma + atlama, tek noktalık yansıma
+        val S = build(200, -7.0, { 55.0 }) { s, t ->
+            val sec = Math.floor(t)
+            var v = moderate(sec)
+            if (sec == 63.0) v += 12.0                            // çok yol yansıması: tek fix +12 km/s
+            if (sec in 105.0..108.0) v = moderate(104.0)          // GPS kesintisi: son fix 4 sn tutulur
+            s.speed = v; s.gpsSpeed = v
+        }
+        assertTrue("eski yöntem ${naiveMinAcc(S)}", naiveMinAcc(S) < -3.5)
+        val r = analyze(S)
+        assertFalse(r.events.any { it.type == "harsh_brake" })
+    }
+
+    @Test fun obdGpsSourceSwitchingIsNotHarsh() {
+        // GPS hızı ~1 sn gecikmeli ve ~3 km/s yüksek; frenlerken OBD takılınca Engine GPS'e geçip geri döner
+        val S = build(200, -6.0, { 50.0 }) { s, t ->
+            s.gpsSpeed = moderate(t - 1.0) + 3.0 + 0.3 * Math.sin(t)
+            val obdLost = (t % 20) in 6.0..7.5
+            s.speed = if (obdLost) s.gpsSpeed else Math.round(moderate(t)).toDouble()
+        }
+        assertTrue("eski yöntem ${naiveMinAcc(S)}", naiveMinAcc(S) < -3.5)
+        assertFalse(analyze(S).events.any { it.type == "harsh_brake" })
+    }
+
+    /** 70 km/s seyir, [t0]'da 1,5 sn -5 m/s² (27 km/s) sert fren, sonra sabit. */
+    private fun hardBrake(t0: Double): (Double) -> Double = { t ->
+        when { t < t0 -> 70.0; t < t0 + 1.5 -> 70 - (t - t0) * 5 * 3.6; else -> 43.0 }
+    }
+
+    @Test fun trueHardBrakeDetectedOnFlatAndDescentWithTagOnlyOnDescent() {
+        val flat = analyze(build(150, 0.0, { t -> Math.round(hardBrake(60.0)(t)).toDouble() }))
+        val down = analyze(build(150, -7.0, { t -> Math.round(hardBrake(60.0)(t)).toDouble() }))
+        val fe = flat.events.filter { it.type == "harsh_brake" }
+        val de = down.events.filter { it.type == "harsh_brake" }
+        assertEquals(1, fe.size); assertEquals(1, de.size)
+        assertTrue(fe[0].value <= -4.0); assertEquals(1.0, fe[0].weight, 1e-9)
+        assertFalse(fe[0].text, "iniş" in fe[0].text)
+        assertTrue(de[0].text, "iniş: motor freni" in de[0].text)
+        assertTrue(coachTips(down).any { "İnişte 1 kez sert frenleme" in it.text })
+        assertTrue(coachTips(flat).none { "İnişte" in it.text })
+        assertTrue(coachTips(flat).any { "ani frenleme" in it.text })
+        // ivmeölçer de aynı anda sert diyorsa doğrulanmış
+        val conf = analyze(build(150, -7.0, { t -> Math.round(hardBrake(60.0)(t)).toDouble() }) { s, t ->
+            s.gLong = (if (t > 60.0 && t <= 61.5) -4.6 else 0.0) / VehicleFrame.G
+        })
+        val ce = conf.events.single { it.type == "harsh_brake" }
+        assertEquals(1.0, ce.weight, 1e-9)
+        assertTrue(ce.text, "doğrulandı" in ce.text && "iniş" in ce.text)
+    }
+
+    @Test fun hardBrakeOnFlatWithNoisyGpsAltitudeIsNotTaggedDescent() {
+        // GPS yüksekliği ±4 m dalgalanıyor (50 m pencereli eğim düzde %-10'a kadar gösterir)
+        val r0 = rnd(7)
+        var n = 0.0
+        val r = analyze(build(150, 0.0, { t -> Math.round(hardBrake(60.0)(t)).toDouble() }) { s, t ->
+            n = 0.8 * n + r0.nextGaussian() * 2.0
+            s.alt = 300.0 + n + (if (t in 55.0..62.0) -(t - 55) * 0.6 else 0.0)   // olay çevresinde yerel çukur
+        })
+        val e = r.events.single { it.type == "harsh_brake" }
+        assertFalse(e.text, "iniş" in e.text)
+    }
+
+    @Test fun trustedPhoneOverridesSpeedGlitch() {
+        // telefon bu sürüşte hız türeviyle uyumlu (gerçek yavaşlamalarda aynı değeri gösteriyor); 100. sn'de hız
+        // okuması 1,5 sn'de 32 km/s düşüyor, 4 sn kalıyor, yavaşça geri geliyor (hatalı hız) ama telefon yumuşak
+        val glitch: (Double) -> Double? = { t ->
+            when { t <= 100.5 || t >= 114.0 -> null; t <= 102.5 -> 60.0 - (t - 100.5) * 16; t <= 106.0 -> 28.0
+                else -> 28.0 + (t - 106.0) * 4 }
+        }
+        val S = build(200, 0.0, { t -> glitch(t) ?: Math.round(moderate(t)).toDouble() }) { s, t ->
+            val p = t % 20
+            s.gLong = (if (t in 100.0..114.0) 0.0 else if (p in 5.0..8.0) -1.5 else if (p in 12.0..20.0) 0.56 else 0.0) /
+                VehicleFrame.G
+        }
+        assertTrue(phoneTrust(S, accelerations(S), DoubleArray(S.size) { (S[it].gLong ?: Double.NaN) * VehicleFrame.G }) == true)
+        assertFalse(analyze(S).events.any { it.type == "harsh_brake" })
+        // aynı veri telefonsuz: hız türevi tek kaynak, olay tam ağırlıkla sayılır
+        val noPhone = S.map { it.copy(gLong = null) }
+        assertEquals(1.0, analyze(noPhone).events.single { it.type == "harsh_brake" }.weight, 1e-9)
+    }
+
+    @Test fun engineBrakingOnDescentIsNotRidingBrakes() {
+        // -5 % inişte motor freniyle hafif yavaşlama (-0,5 m/s²; fren gücü ~1 m/s²) ve sonra gazla geri alma
+        val f: (Double) -> Double = { t -> val p = t % 12; if (p < 8) 60 - p * 0.5 * 3.6 else 45.6 + (p - 8) / 4 * 14.4 }
+        val r = analyze(build(260, -5.0, f) { s, t -> s.gLong = (if (t % 12 < 8) -0.5 else 1.0) / VehicleFrame.G })
+        assertFalse(r.events.any { it.type == "descent_brake" })
+        assertTrue(r.metrics.longestDescentKm > 0.5)
+        assertTrue(coachTips(r).any { "motor freni iyi kullanılmış" in it.text })
     }
 
     @Test fun harshCorneringDetected() {
