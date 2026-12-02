@@ -27,6 +27,7 @@ import androidx.core.content.FileProvider
 import com.ta2fga.rotiva.BuildConfig
 import com.ta2fga.rotiva.core.RawMeta
 import com.ta2fga.rotiva.core.cleanShareDir
+import com.ta2fga.rotiva.core.rawShareErrorText
 import com.ta2fga.rotiva.core.rawReadmeText
 import com.ta2fga.rotiva.core.rawShareSubject
 import com.ta2fga.rotiva.core.rawZipName
@@ -47,6 +48,13 @@ class RawShareState {
     var busy by mutableStateOf(false)
     var showProgress by mutableStateOf(false)
     fun request(id: String) { if (!busy) confirmId = id }
+    /** Onaydan sonra işi başlatır; zaten sürüyorsa (çift dokunuş) null döner. */
+    fun begin(): String? {
+        if (busy) return null
+        val id = confirmId ?: return null
+        confirmId = null; busy = true
+        return id
+    }
 }
 
 @Composable
@@ -57,21 +65,22 @@ fun rememberRawShare(): RawShareState = remember { RawShareState() }
 fun RawShareHost(st: RawShareState) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    st.confirmId?.let { id ->
+    st.confirmId?.let { _ ->
         AlertDialog(
             onDismissRequest = { st.confirmId = null },
             title = { Text("Ham veriyi paylaş") },
             text = { Text("Ham veri konum (GPS) bilgisi içerir. Paylaşılsın mı?") },
             confirmButton = {
                 TextButton(onClick = {
-                    st.confirmId = null
-                    st.busy = true
+                    val id = st.begin() ?: return@TextButton      // çift dokunuşta ikinci ZIP başlatılmaz
                     scope.launch {
                         val progress = launch { delay(1000); st.showProgress = true }   // kısa işlerde gösterme
                         try {
-                            val zip = withContext(Dispatchers.IO) { runCatching { buildRawZip(ctx, id) }.getOrNull() }
-                            if (zip == null) Toast.makeText(ctx, "Ham veri bulunamadı", Toast.LENGTH_SHORT).show()
-                            else launchRawShare(ctx, zip, rawShareSubject(tripIdToTs(id)))
+                            val zip = withContext(Dispatchers.IO) { runCatching { buildRawZip(ctx, id) } }
+                            // paylaşım başlatılamazsa (FileProvider/etkinlik hatası) uygulama çökmesin
+                            val err = zip.exceptionOrNull()
+                                ?: runCatching { launchRawShare(ctx, zip.getOrThrow(), rawShareSubject(tripIdToTs(id))) }.exceptionOrNull()
+                            if (err != null) Toast.makeText(ctx, rawShareErrorText(err), Toast.LENGTH_SHORT).show()
                         } finally {
                             progress.cancel(); st.showProgress = false; st.busy = false
                         }

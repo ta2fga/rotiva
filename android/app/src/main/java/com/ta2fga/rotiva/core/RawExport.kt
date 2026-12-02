@@ -28,6 +28,10 @@ data class RawMeta(
 /** Ham veri bulunamadı / okunamadı (CSV yok, boş ya da başlığı bozuk). */
 class RawDataMissing(msg: String) : IOException(msg)
 
+/** Paylaşım hatası için kullanıcı bildirimi: CSV yoksa "bulunamadı", diğer hatalar (disk, izin, seçici) ayrı. */
+fun rawShareErrorText(e: Throwable): String =
+    if (e is RawDataMissing) "Ham veri bulunamadı" else "Ham veri paylaşılamadı"
+
 /** Sürüş kimliğini dosya adında güvenli hâle getirir (yalnızca harf, rakam, _ ve -). */
 fun safeTripId(id: String): String = id.replace(Regex("[^A-Za-z0-9_-]"), "_").ifEmpty { "surus" }
 

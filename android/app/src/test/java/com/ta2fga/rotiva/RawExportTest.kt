@@ -91,4 +91,21 @@ class RawExportTest {
         assertFalse(old.exists()); assertTrue(keep.exists()); assertTrue(fresh.exists())
         assertEquals(0, cleanShareDir(File(dir, "nope")))
     }
+
+    @Test fun errorTextDistinguishesMissingData() {
+        assertEquals("Ham veri bulunamadı", rawShareErrorText(RawDataMissing("x")))
+        assertEquals("Ham veri paylaşılamadı", rawShareErrorText(java.io.IOException("disk dolu")))
+        assertEquals("Ham veri paylaşılamadı", rawShareErrorText(IllegalArgumentException("root yok")))
+    }
+
+    @Test fun doubleTapStartsOnlyOneShare() {
+        val st = com.ta2fga.rotiva.ui.RawShareState()
+        st.request("a")
+        assertEquals("a", st.begin())
+        assertTrue(st.busy); assertNull(st.confirmId)
+        assertNull(st.begin())                 // ikinci dokunuş
+        st.request("b"); assertNull(st.confirmId)   // iş sürerken yeni istek yok
+        st.busy = false
+        assertNull(st.begin())                 // onay yokken başlamaz
+    }
 }
